@@ -17,6 +17,7 @@ include dcipipeline/agents/*/agent.yml
 include dcipipeline/pipeline.yml
 include dciqueue/dci-queue.bash_completion
 include examples/*
+include scripts/dci-queue
 include requirements.txt
 include sysconfig/*
 include systemd/*
