@@ -15,6 +15,7 @@
 
 import io
 import json
+import multiprocessing
 import os
 import shutil
 import tempfile
@@ -24,7 +25,14 @@ import uuid
 from contextlib import redirect_stdout
 from unittest.mock import patch
 
-from dciqueue import lib, main, run_cmd, schedule_cmd
+from dciqueue import attrs, lib, main, run_cmd, schedule_cmd
+
+
+def set_attr_worker(top_dir, pool, resource, assignment):
+    """Run a set-attr command from a child process."""
+    return main.main(
+        ["dci-queue", "-t", top_dir, "set-attr", pool, resource, assignment]
+    )
 
 
 class TestQueue(unittest.TestCase):
@@ -1300,6 +1308,214 @@ fi
         self.assertFalse(
             os.path.exists(log_file), "No log file should exist since job didn't run"
         )
+
+    def show_attr(self, pool, resource):
+        with io.StringIO() as buf, redirect_stdout(buf):
+            rc = main.main(["dci-queue", "show-attr", pool, resource])
+            return rc, buf.getvalue()
+
+    def stored_attrs(self, pool, resource):
+        path = attrs.attr_path(self.queue_dir, pool, resource)
+        with open(path) as fd:
+            return json.load(fd)
+
+    def test_add_pool_creates_attr_store(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.dir_exists("attr", "sno")
+        self.assertEqual(main.main(["dci-queue", "remove-pool", "-n", "sno"]), 0)
+        self.doesnt_exist("attr", "sno")
+
+    def test_pool_without_attr_store_keeps_working(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "8nodes"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "8nodes", "cluster4"]), 0
+        )
+        # simulate a pool created before the attribute store existed
+        shutil.rmtree(os.path.join(self.queue_dir, "attr"))
+        self.assertEqual(main.main(["dci-queue", "list", "8nodes"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "schedule", "8nodes", "echo", "@RESOURCE"]), 0
+        )
+        rc, output = self.show_attr("8nodes", "cluster4")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            output, "No declared values on the 8nodes/cluster4 resource.\n"
+        )
+
+    def test_set_attr_then_show_attr(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server05-sno"]), 0
+        )
+        self.assertEqual(
+            main.main(
+                ["dci-queue", "set-attr", "sno", "server05-sno", "has_radio=true"]
+            ),
+            0,
+        )
+        rc, output = self.show_attr("sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "has_radio = true\n")
+        self.assertIs(self.stored_attrs("sno", "server05-sno")["has_radio"], True)
+
+    def test_set_attr_merges_with_existing_values(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        for assignment in ("has_radio=true", "ptp=true", "fec=false"):
+            self.assertEqual(
+                main.main(["dci-queue", "set-attr", "sno", "server05-sno", assignment]),
+                0,
+            )
+        self.assertEqual(
+            self.stored_attrs("sno", "server05-sno"),
+            {"has_radio": True, "ptp": True, "fec": False},
+        )
+        rc, output = self.show_attr("sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            output, "fec       = false\nhas_radio = true\nptp       = true\n"
+        )
+
+    def test_set_attr_types(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(
+            main.main(
+                [
+                    "dci-queue",
+                    "set-attr",
+                    "sno",
+                    "server05-sno",
+                    "version=4.18.6",
+                    "cpu=4.18",
+                    "build=0012",
+                ]
+            ),
+            0,
+        )
+        stored = self.stored_attrs("sno", "server05-sno")
+        self.assertIsInstance(stored["version"], str)
+        self.assertIsInstance(stored["cpu"], float)
+        self.assertIsInstance(stored["build"], int)
+        self.assertNotIsInstance(stored["build"], bool)
+        self.assertEqual(stored, {"version": "4.18.6", "cpu": 4.18, "build": 12})
+
+    def test_set_attr_quoted_value_stays_text(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(
+            main.main(
+                ["dci-queue", "set-attr", "sno", "server05-sno", "build_id='0012'"]
+            ),
+            0,
+        )
+        stored = self.stored_attrs("sno", "server05-sno")
+        self.assertEqual(stored, {"build_id": "0012"})
+        rc, output = self.show_attr("sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "build_id = 0012\n")
+
+    def test_show_attr_without_store(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server05-sno"]), 0
+        )
+        rc, output = self.show_attr("sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            output, "No declared values on the sno/server05-sno resource.\n"
+        )
+        self.doesnt_exist("attr", "sno", "server05-sno")
+
+    def test_show_attr_with_invalid_store(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        path = attrs.attr_path(self.queue_dir, "sno", "server05-sno")
+        with open(path, "w") as fd:
+            fd.write("not json at all")
+        rc, output = self.show_attr("sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            output, "No declared values on the sno/server05-sno resource.\n"
+        )
+        with open(path, "w") as fd:
+            json.dump(["has_radio"], fd)
+        rc, output = self.show_attr("sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            output, "No declared values on the sno/server05-sno resource.\n"
+        )
+
+    def test_set_attr_concurrent_updates_are_merged(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        assignments = [(key, "%s=true" % key) for key in ("has_radio", "ptp", "fec")]
+        processes = [
+            multiprocessing.Process(
+                target=set_attr_worker,
+                args=(self.queue_dir, "sno", "server05-sno", assignment),
+            )
+            for _, assignment in assignments
+        ]
+        for process in processes:
+            process.start()
+        for process in processes:
+            process.join()
+            self.assertEqual(process.exitcode, 0)
+        self.assertEqual(
+            self.stored_attrs("sno", "server05-sno"),
+            {key: True for key, _ in assignments},
+        )
+
+    def test_set_attr_rejects_invalid_assignments(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        for assignment in ("has_radio", "=true", "has_radio=", "ptp=inf", "fec=nan"):
+            self.assertEqual(
+                main.main(["dci-queue", "set-attr", "sno", "server05-sno", assignment]),
+                1,
+                assignment,
+            )
+            self.doesnt_exist("attr", "sno", "server05-sno")
+        self.assertEqual(
+            main.main(
+                [
+                    "dci-queue",
+                    "set-attr",
+                    "sno",
+                    "server05-sno",
+                    "has_radio=true",
+                    "ptp=",
+                ]
+            ),
+            1,
+        )
+        self.doesnt_exist("attr", "sno", "server05-sno")
+
+    def test_parse_value_dialect(self):
+        for raw, expected in (
+            ("42", 42),
+            ("-3", -3),
+            ("4.18", 4.18),
+            ("4.18.6", "4.18.6"),
+            ("true", True),
+            ("TRUE", True),
+            ("False", False),
+            ("yes", "yes"),
+            ("on", "on"),
+            ("off", "off"),
+            ("null", "null"),
+            ("'0012'", "0012"),
+            ('"0012"', "0012"),
+            ("some text", "some text"),
+        ):
+            self.assertEqual(attrs.parse_value(raw), expected, raw)
+        self.assertIs(attrs.parse_value("1"), 1)
+        for raw in ("", "inf", "INF", "-inf", "nan", "NaN"):
+            with self.assertRaises(ValueError):
+                attrs.parse_value(raw)
+        for raw in (None, True, 1, 1.5, [], {}, ()):
+            with self.assertRaises(ValueError):
+                attrs.parse_value(raw)
+        self.assertEqual(attrs.format_value(True), "true")
+        self.assertEqual(attrs.format_value(False), "false")
+        self.assertEqual(attrs.format_value(12), "12")
+        self.assertEqual(attrs.format_value(4.18), "4.18")
+        self.assertEqual(attrs.format_value("0012"), "0012")
 
 
 if __name__ == "__main__":
