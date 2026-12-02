@@ -25,7 +25,7 @@ from contextlib import contextmanager
 
 log = logging.getLogger(__name__)
 
-DIRS = ("pool", "queue", "available", "log", "reason")
+DIRS = ("pool", "queue", "available", "log", "reason", "attr")
 CRONTAB_LINE_FMT = "  *  *  *  *  *         dci-queue%s run %s"
 CRONTAB_CLEAN_LINE_FMT = "  @reboot               dci-queue%s clean %s"
 
