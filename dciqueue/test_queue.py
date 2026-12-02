@@ -1360,19 +1360,26 @@ fi
 
     def test_set_attr_merges_with_existing_values(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
-        for assignment in ("has_radio=true", "ptp=true", "fec=false"):
+        for assignment in ("has_radio=true", "ptp=true", "fec=false", "version=4.18.6"):
             self.assertEqual(
                 main.main(["dci-queue", "set-attr", "sno", "server05-sno", assignment]),
                 0,
             )
         self.assertEqual(
             self.stored_attrs("sno", "server05-sno"),
-            {"has_radio": True, "ptp": True, "fec": False},
+            {
+                "has_radio": True,
+                "ptp": True,
+                "fec": False,
+                "version": "4.18.6",
+            },
         )
         rc, output = self.show_attr("sno", "server05-sno")
         self.assertEqual(rc, 0)
         self.assertEqual(
-            output, "fec       = false\nhas_radio = true\nptp       = true\n"
+            output,
+            "fec       = false\nhas_radio = true\nptp       = true\n"
+            'version   = "4.18.6"\n',
         )
 
     def test_set_attr_types(self):
@@ -1410,7 +1417,7 @@ fi
         self.assertEqual(stored, {"build_id": "0012"})
         rc, output = self.show_attr("sno", "server05-sno")
         self.assertEqual(rc, 0)
-        self.assertEqual(output, "build_id = 0012\n")
+        self.assertEqual(output, 'build_id = "0012"\n')
 
     def test_show_attr_without_store(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
@@ -1515,7 +1522,7 @@ fi
         self.assertEqual(attrs.format_value(False), "false")
         self.assertEqual(attrs.format_value(12), "12")
         self.assertEqual(attrs.format_value(4.18), "4.18")
-        self.assertEqual(attrs.format_value("0012"), "0012")
+        self.assertEqual(attrs.format_value("0012"), '"0012"')
 
 
 if __name__ == "__main__":

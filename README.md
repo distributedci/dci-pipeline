@@ -1025,15 +1025,17 @@ $ dci-queue set-attr sno server05-sno has_radio=true cpu=4.18 version=4.18.6
 $ dci-queue show-attr sno server05-sno
 cpu       = 4.18
 has_radio = true
-version   = 4.18.6
+version   = "4.18.6"
 ```
 
 Values are typed when they are written: an integer is stored as a number, a
 finite decimal as a float, `true`/`false` in any case as a boolean, and
-anything else as text. A value surrounded by matching quotes is kept as
-text, which is how a numeric looking identifier survives:
+anything else as text. When displayed, text values appear between double
+quotes, while numbers and booleans (`true`/`false`) appear bare. A value
+surrounded by matching quotes is kept as text, which is how a numeric
+looking identifier survives:
 `dci-queue set-attr sno server05-sno build_id="'0012'"` stores and displays
-the text `0012` rather than the number `12` (the quotes have to reach the
+the text `"0012"` rather than the number `12` (the quotes have to reach the
 command, so the shell needs its own quoting). Empty values and non-finite
 numbers are refused.
 

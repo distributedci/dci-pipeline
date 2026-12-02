@@ -66,12 +66,17 @@ def parse_value(value):
 
 
 def format_value(value):
-    """Render a stored value so that parse_value() reads it back the same."""
+    """Render a stored value so that parse_value() reads it back the same.
+
+    Booleans are rendered as true/false and numbers bare, while text is
+    emitted between double quotes. parse_value() strips a matching pair of
+    surrounding quotes, so a text value reads back as text.
+    """
     if isinstance(value, bool):
         return "true" if value else "false"
     if isinstance(value, (int, float)):
         return str(value)
-    return value
+    return '"%s"' % value
 
 
 def is_scalar(value):
