@@ -8,6 +8,7 @@
 
 _dci_queue() {
     local cur prev opts opt verb pool_name dci_queue_dir i skip_next positional
+    local all_resources
     opt=-W
     COMPREPLY=()
     cur="${COMP_WORDS[COMP_CWORD]}"
@@ -34,6 +35,7 @@ _dci_queue() {
     pool_name=""
     positional=0
     skip_next=0
+    all_resources=0
     for (( i=1; i < COMP_CWORD; i++ )); do
         if (( skip_next )); then
             skip_next=0
@@ -42,6 +44,9 @@ _dci_queue() {
         case "${COMP_WORDS[i]}" in
             -l|--log-level|-t|--top-dir|-n|--lines|--priority|-e|--extra-pool)
                 skip_next=1
+                ;;
+            --all)
+                all_resources=1
                 ;;
             -*)
                 ;;
@@ -88,6 +93,9 @@ _dci_queue() {
             remove-resource)
                 opts="-f --force"
                 ;;
+            set-attr)
+                opts="-h --help --all --unset --clear --no-restore"
+                ;;
             *)
                 return 0
                 ;;
@@ -121,6 +129,9 @@ _dci_queue() {
                 return 0
                 ;;
             set-attr|show-attr)
+                if [ "$verb" = "set-attr" ] && (( all_resources )); then
+                    return 0
+                fi
                 opts="$(ls "$dci_queue_dir/pool/$pool_name/" 2>/dev/null | grep -v '^\.')"
                 COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
                 return 0

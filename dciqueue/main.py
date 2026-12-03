@@ -126,6 +126,7 @@ def main(cmdargs=sys.argv):
     topdir = os.path.dirname(__file__)
 
     commands = {}
+    modules = {}
     for _, name, _ in pkgutil.iter_modules([topdir]):
         if name.endswith("_cmd"):
             imported_module = importlib.import_module("dciqueue." + name)
@@ -136,12 +137,22 @@ def main(cmdargs=sys.argv):
                 continue
             cmd = getattr(imported_module, REGISTER_ENTRY_POINT)(subparsers)
             commands[cmd] = getattr(imported_module, EXECUTE_ENTRY_POINT)
+            modules[cmd] = imported_module
 
-    args = parser.parse_args(cmdargs[1:])
+    args, extra = parser.parse_known_args(cmdargs[1:])
 
     if not args.command:
         parser.print_usage()
         return 1
+
+    if extra:
+        # Before Python 3.13 argparse cannot interleave variadic positionals
+        # with optionals, so a sub-command may opt in to collect the leftovers
+        # through a module level EXTRA_ARGUMENTS_ATTR attribute.
+        extra_attr = getattr(modules.get(args.command), "EXTRA_ARGUMENTS_ATTR", None)
+        if extra_attr is None:
+            parser.error("unrecognized arguments: %s" % " ".join(extra))
+        setattr(args, extra_attr, extra)
 
     try:
         if not os.path.exists(args.top_dir):

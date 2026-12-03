@@ -1045,6 +1045,87 @@ kept. The values are stored as JSON in
 `<top_dir>/attr/<pool>/<resource>`, `<top_dir>` being the value of
 `--top-dir` (or of `DCI_QUEUE_DIR`).
 
+#### Erasing and restoring
+
+`--unset` removes some declared keys, while `--clear` erases everything
+declared on the resource before applying the assignments given on the command
+line. Both are refused together. A JSON object can replace the whole value
+list of a resource in one go.
+
+Every write that changes something prints the command line restoring the
+previous values, so a mistaken change can be reverted by pasting it back. A
+resource that had nothing declared is restored by a bare `--clear`. Use
+`--no-restore` to silence those lines, for instance in a script:
+
+```ShellSession
+$ dci-queue set-attr sno server05-sno has_radio=true cpu=4.18
+dci-queue set-attr sno server05-sno --clear
+$ dci-queue set-attr sno server05-sno --unset cpu
+dci-queue set-attr sno server05-sno --clear '{"cpu": 4.18, "has_radio": true}'
+$ dci-queue set-attr sno server05-sno --clear '{"installed": false}'
+dci-queue set-attr sno server05-sno --clear '{"has_radio": true}'
+$ dci-queue set-attr sno server05-sno --clear '{"has_radio": true}'
+dci-queue set-attr sno server05-sno --clear '{"installed": false}'
+$ dci-queue show-attr sno server05-sno
+has_radio = true
+```
+
+A text value cannot contain a single quote, because the restore line wraps
+the JSON object it prints between single quotes and such a value could not be
+read back.
+
+The store is plain JSON on a shared host, and the restore lines echo the
+declared values, so credentials must never be declared as attributes.
+
+#### Applying the same change to a whole pool
+
+`--all` applies the same change to every resource of the pool. The resource
+names come from the pool directory, the update is reported by a summary line
+and one restore line per changed resource, and a resource whose values would
+not change is not written at all:
+
+```ShellSession
+$ dci-queue set-attr sno_baremetal --all has_radio=true
+5 resources updated: sno1 sno2 sno3 sno4 sno5
+dci-queue set-attr sno_baremetal sno1 --clear
+dci-queue set-attr sno_baremetal sno2 --clear
+dci-queue set-attr sno_baremetal sno3 --clear
+dci-queue set-attr sno_baremetal sno4 --clear
+dci-queue set-attr sno_baremetal sno5 --clear
+
+$ dci-queue set-attr sno_baremetal --all has_radio=true
+0 resources updated
+
+$ dci-queue set-attr sno_baremetal --all --clear '{"installed": false}'
+5 resources updated: sno1 sno2 sno3 sno4 sno5
+dci-queue set-attr sno_baremetal sno1 --clear '{"has_radio": true}'
+dci-queue set-attr sno_baremetal sno2 --clear '{"has_radio": true}'
+dci-queue set-attr sno_baremetal sno3 --clear '{"has_radio": true}'
+dci-queue set-attr sno_baremetal sno4 --clear '{"has_radio": true}'
+dci-queue set-attr sno_baremetal sno5 --clear '{"has_radio": true}'
+```
+
+A targeted change prints the restore line of that resource only:
+
+```ShellSession
+$ dci-queue set-attr sno_baremetal sno1 has_radio=true
+dci-queue set-attr sno_baremetal sno1 --clear '{"installed": false}'
+```
+
+`--all` and a resource name are mutually exclusive, and a bulk call with no
+assignment, `--unset` or `--clear` is refused. Nothing is written before the
+whole command line is understood, an empty pool reports `0 resources updated`
+and creates nothing, and `--no-restore` works with `--all` too, which keeps a
+bulk change quiet in a script.
+
+Two decisions are worth knowing:
+
+- the availability of the pool is never touched, so a powered off machine
+  stays unavailable and is not made bookable by declaring attributes on it;
+- the values are not remembered for a resource added later: a machine added
+  to a pool whose resources received a bulk change carries nothing, stays
+  idle, and is not reported by a later bulk call until it is written itself.
+
 ### Interactions with dci-pipeline-check and dci-pipeline-schedule
 
 When `dci-pipeline-check` and `dci-pipeline-schedule` are used in
