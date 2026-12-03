@@ -27,8 +27,27 @@ import json
 import logging
 import math
 import os
+import shlex
 
 log = logging.getLogger(__name__)
+
+
+def validate_value(value):
+    """Refuse a typed value that cannot be stored or restored faithfully.
+
+    Only scalars are accepted. A text value cannot contain a single quote
+    because a restore line wraps the JSON object it prints between single
+    quotes, so such a value could never be read back.
+    """
+    if isinstance(value, str):
+        if value == "":
+            raise ValueError("empty value")
+        if "'" in value:
+            raise ValueError("a single quote is not allowed in a text value")
+        return value
+    if not is_scalar(value):
+        raise ValueError("only scalar values can be declared")
+    return value
 
 
 def parse_value(value):
@@ -44,9 +63,9 @@ def parse_value(value):
     if value == "":
         raise ValueError("empty value")
     if len(value) > 1 and value[0] == value[-1] and value[0] in ("'", '"'):
-        return value[1:-1]
+        return validate_value(value[1:-1])
     try:
-        return int(value)
+        return validate_value(int(value))
     except ValueError:
         pass
     try:
@@ -56,13 +75,13 @@ def parse_value(value):
     if number is not None:
         if not math.isfinite(number):
             raise ValueError("non finite value")
-        return number
+        return validate_value(number)
     lowered = value.lower()
     if lowered == "true":
         return True
     if lowered == "false":
         return False
-    return value
+    return validate_value(value)
 
 
 def format_value(value):
@@ -115,8 +134,13 @@ def load_attrs(top_dir, pool, resource):
     return result
 
 
-def save_attrs(top_dir, pool, resource, attrs):
-    """Merge attributes into the store of a resource under an exclusive lock."""
+def save_attrs(top_dir, pool, resource, attrs, replace=False):
+    """Store attributes for a resource under an exclusive lock.
+
+    By default the values are merged into the ones already declared. With
+    replace=True the store is rewritten from the given values only, which is
+    what makes removing a key possible.
+    """
     path = attr_path(top_dir, pool, resource)
     directory = os.path.dirname(path)
     tmp_path = "%s.tmp.%d" % (path, os.getpid())
@@ -124,7 +148,7 @@ def save_attrs(top_dir, pool, resource, attrs):
     with open(path + ".lck", "a+") as lock_fd:
         fcntl.lockf(lock_fd, fcntl.LOCK_EX)
         try:
-            merged = load_attrs(top_dir, pool, resource)
+            merged = {} if replace else load_attrs(top_dir, pool, resource)
             merged.update(attrs)
             with open(tmp_path, "w") as fd:
                 json.dump(merged, fd)
@@ -136,6 +160,19 @@ def save_attrs(top_dir, pool, resource, attrs):
             if os.path.exists(tmp_path):
                 os.unlink(tmp_path)
     log.debug("Saved attributes %s on %s/%s" % (sorted(attrs), pool, resource))
+
+
+def restore_command(pool, resource, previous):
+    """Return the command line that restores a given attribute snapshot.
+
+    The whole snapshot is passed as a JSON object to --clear, which is the
+    only form restoring it exactly: merging new values would leave behind
+    the keys the wiped command added.
+    """
+    target = "dci-queue set-attr %s %s" % (shlex.quote(pool), shlex.quote(resource))
+    if not previous:
+        return "%s --clear" % target
+    return "%s --clear %s" % (target, shlex.quote(json.dumps(previous, sort_keys=True)))
 
 
 # attrs.py ends here
