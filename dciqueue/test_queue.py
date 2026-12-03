@@ -23,7 +23,7 @@ import tempfile
 import time
 import unittest
 import uuid
-from contextlib import redirect_stdout
+from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
 from dciqueue import attrs, lib, main, run_cmd, schedule_cmd
@@ -1599,6 +1599,209 @@ fi
         self.assertEqual(
             self.stored_attrs("sno", "sno1"), {"has_radio": True, "cpu": 4.18}
         )
+
+    def test_set_all_reports_the_single_updated_resource(self):
+        self.add_pool_with_resources("sno", "sno1")
+        rc, output = self.set_attr("sno", "--all", "has_radio=true")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            output,
+            "1 resource updated: sno1\ndci-queue set-attr sno sno1 --clear\n",
+        )
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {"has_radio": True})
+
+    def test_set_all_writes_every_valueless_resource(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2", "sno3", "sno4", "sno5")
+        rc, output = self.set_attr("sno", "--all", "installed=false")
+        self.assertEqual(rc, 0)
+        lines = output.splitlines()
+        self.assertEqual(lines[0], "5 resources updated: sno1 sno2 sno3 sno4 sno5")
+        self.assertEqual(len(lines), 6)
+        for name in ("sno1", "sno2", "sno3", "sno4", "sno5"):
+            self.assertEqual(self.stored_attrs("sno", name), {"installed": False})
+        for index, name in enumerate(("sno1", "sno2", "sno3", "sno4", "sno5"), 1):
+            self.assertEqual(lines[index], "dci-queue set-attr sno %s --clear" % name)
+
+    def test_set_all_leaves_the_availability_untouched(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        # a powered off resource is not available and must stay that way
+        os.unlink(os.path.join(self.queue_dir, "available", "sno", "sno2"))
+        before = self.available_snapshot("sno")
+        self.assertEqual(sorted(before), ["sno1"])
+        rc, _ = self.set_attr("sno", "--all", "installed=false")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.available_snapshot("sno"), before)
+
+    def test_set_all_clear_with_a_json_object(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        for name in ("sno1", "sno2"):
+            self.assertEqual(
+                self.set_attr("sno", name, "build_id='0012'", "cpu=4.18")[0], 0
+            )
+        rc, output = self.set_attr("sno", "--all", "--clear", '{"installed": false}')
+        self.assertEqual(rc, 0)
+        lines = output.splitlines()
+        self.assertEqual(lines[0], "2 resources updated: sno1 sno2")
+        self.assertEqual(len(lines), 3)
+        self.assertTrue(lines[1].startswith("dci-queue set-attr sno sno1 --clear "))
+        self.assertTrue(lines[2].startswith("dci-queue set-attr sno sno2 --clear "))
+        for name in ("sno1", "sno2"):
+            self.assertEqual(self.stored_attrs("sno", name), {"installed": False})
+        rc = main.main(shlex.split(lines[1]))
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.stored_attrs("sno", "sno1"), {"build_id": "0012", "cpu": 4.18}
+        )
+
+    def test_set_all_on_an_empty_pool_updates_nothing(self):
+        self.add_pool_with_resources("sno")
+        rc, output = self.set_attr("sno", "--all", "installed=false")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "0 resources updated\n")
+        self.assertEqual(os.listdir(os.path.join(self.queue_dir, "attr", "sno")), [])
+
+    def test_set_all_is_not_remembered_for_a_later_resource(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assertEqual(self.set_attr("sno", "--all", "installed=false")[0], 0)
+        self.assertEqual(main.main(["dci-queue", "add-resource", "sno", "sno2"]), 0)
+        self.doesnt_exist("attr", "sno", "sno2")
+        rc, output = self.show_attr("sno", "sno2")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "No declared values on the sno/sno2 resource.\n")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc, output = self.set_attr("sno", "--all", "--unset", "installed")
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            output,
+            "1 resource updated: sno1\n"
+            "dci-queue set-attr sno sno1 --clear '{\"installed\": false}'\n",
+        )
+        self.doesnt_exist("attr", "sno", "sno2")
+
+    def test_set_all_repeated_write_prints_no_restore(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        self.assertEqual(self.set_attr("sno", "--all", "has_radio=true")[0], 0)
+        rc, output = self.set_attr("sno", "--all", "has_radio=true")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "0 resources updated\n")
+
+    def test_set_all_unset_of_an_absent_name_is_a_no_op(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        self.assertEqual(self.set_attr("sno", "--all", "has_radio=true")[0], 0)
+        rc, output = self.set_attr("sno", "--all", "--unset", "ptp")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "0 resources updated\n")
+        for name in ("sno1", "sno2"):
+            self.assertEqual(self.stored_attrs("sno", name), {"has_radio": True})
+
+    def test_set_all_creates_only_the_written_stores(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        shutil.rmtree(os.path.join(self.queue_dir, "attr"))
+        rc, output = self.set_attr("sno", "--all", "--unset", "has_radio")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "0 resources updated\n")
+        self.doesnt_exist("attr", "sno")
+        self.assertEqual(self.set_attr("sno", "sno2", "has_radio=true")[0], 0)
+        self.doesnt_exist("attr", "sno", "sno1")
+        self.file_exists("attr", "sno", "sno2")
+
+    def test_set_all_accepts_several_assignments(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        rc, output = self.set_attr("sno", "--all", "has_radio=true", "installed=false")
+        self.assertEqual(rc, 0)
+        lines = output.splitlines()
+        self.assertEqual(lines[0], "2 resources updated: sno1 sno2")
+        self.assertEqual(len(lines), 3)
+        for name in ("sno1", "sno2"):
+            self.assertEqual(
+                self.stored_attrs("sno", name),
+                {"has_radio": True, "installed": False},
+            )
+        rc, output = self.set_attr(
+            "sno", "--all", "--clear", '{"has_radio": true}', "y=2"
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(output.splitlines()[0], "2 resources updated: sno1 sno2")
+        for name in ("sno1", "sno2"):
+            self.assertEqual(
+                self.stored_attrs("sno", name), {"has_radio": True, "y": 2}
+            )
+
+    def test_set_all_no_restore_keeps_the_summary_only(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        rc, output = self.set_attr("sno", "--all", "--no-restore", "installed=false")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "2 resources updated: sno1 sno2\n")
+
+    def test_set_all_reports_the_written_resources_before_a_failure(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2", "sno3")
+        # a directory in place of the second store makes its write fail
+        os.makedirs(os.path.join(self.queue_dir, "attr", "sno", "sno2"))
+        with redirect_stderr(io.StringIO()):
+            rc, output = self.set_attr(
+                "sno", "--all", "--clear", '{"installed": false}'
+            )
+        self.assertEqual(rc, 1)
+        self.assertEqual(
+            output,
+            "1 resource updated: sno1\ndci-queue set-attr sno sno1 --clear\n",
+        )
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {"installed": False})
+        self.doesnt_exist("attr", "sno", "sno3")
+
+    def test_set_all_rejects_the_mixed_forms(self):
+        self.add_pool_with_resources("sno", "sno1")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc, output = self.set_attr("sno", "--all", "sno1", "has_radio=true")
+        self.assertEqual(rc, 1)
+        self.assertEqual(output, "")
+        self.assertIn("--all cannot be used with a resource name", stderr.getvalue())
+        with redirect_stderr(io.StringIO()):
+            rc, _ = self.set_attr("sno", "--all", "has_radio=true", "sno1")
+        self.assertEqual(rc, 1)
+        with redirect_stderr(io.StringIO()):
+            rc, _ = self.set_attr("sno", "--unset", "has_radio")
+        self.assertEqual(rc, 1)
+        with redirect_stderr(io.StringIO()):
+            rc, _ = self.set_attr("sno", "--all")
+        self.assertEqual(rc, 1)
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_rejects_a_forgotten_resource_name(self):
+        self.add_pool_with_resources("sno", "sno1")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc, output = self.set_attr("sno", "--clear", "a=1", "b=2")
+        self.assertEqual(rc, 1)
+        self.assertEqual(output, "")
+        self.assertIn("A resource name is required", stderr.getvalue())
+        self.assertEqual(os.listdir(os.path.join(self.queue_dir, "attr", "sno")), [])
+
+    def test_set_attr_rejects_an_invalid_resource_name(self):
+        self.add_pool_with_resources("sno", "sno1")
+        for name in ("../evil", "../../evil", "a/b", "..", ".hidden", "a=b"):
+            with redirect_stderr(io.StringIO()):
+                rc, output = self.set_attr("sno", name, "has_radio=true")
+            self.assertEqual(rc, 1, name)
+            self.assertEqual(output, "", name)
+        self.assertFalse(os.path.exists(os.path.join(self.queue_dir, "evil")))
+        self.assertEqual(os.listdir(os.path.join(self.queue_dir, "attr", "sno")), [])
+
+    def test_set_all_rejects_invalid_assignments_before_writing(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        for arguments in (
+            ("sno", "--all", "ptp=inf"),
+            ("sno", "--all", "has_radio"),
+            ("sno", "--all", "--clear", "--unset", "ptp"),
+        ):
+            with redirect_stderr(io.StringIO()):
+                rc, _ = self.set_attr(*arguments)
+            self.assertEqual(rc, 1, arguments)
+        for name in ("sno1", "sno2"):
+            self.doesnt_exist("attr", "sno", name)
 
     def test_parse_value_dialect(self):
         for raw, expected in (
