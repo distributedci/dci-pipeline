@@ -1045,6 +1045,44 @@ kept. The values are stored as JSON in
 `<top_dir>/attr/<pool>/<resource>`, `<top_dir>` being the value of
 `--top-dir` (or of `DCI_QUEUE_DIR`).
 
+#### The JSON object form
+
+An assignment can also be written as one strict JSON object. The object keeps
+the type of every value exactly as written, which contrasts with the
+`key=value` form where the dci-queue value dialect decides the type:
+
+```ShellSession
+$ dci-queue set-attr sno server05-sno '{"build": "0012", "cpu": 4.18}'
+$ dci-queue show-attr sno server05-sno
+build = "0012"
+cpu   = 4.18
+$ dci-queue set-attr sno server05-sno build=0012
+$ dci-queue show-attr sno server05-sno
+build = 12
+cpu   = 4.18
+```
+
+The text `"0012"` stays text in the object form, while the pair form reads
+`0012` as the number `12`. A call merges into the values already declared, so
+mixing the forms across successive calls keeps the type each value was
+written with.
+
+The object is read from the command line, from a file with `@path`, or from
+standard input with `@-`:
+
+```ShellSession
+$ dci-queue set-attr sno server05-sno @attributes.json
+$ echo '{"has_radio": true}' | dci-queue set-attr sno server05-sno @-
+```
+
+Only one JSON object is accepted per call and it cannot be mixed with
+`key=value` pairs, so a value is never typed two different ways. The object
+must be a strict JSON object: YAML input, a comment, a trailing comma, a
+duplicate key, a non-finite number, a `null` value, a nested object or array
+and an empty object are all refused, as is a payload that is an array or a
+bare scalar. A path given without the leading `@` is refused with a reminder
+to prepend it.
+
 #### Erasing and restoring
 
 `--unset` removes some declared keys, while `--clear` erases everything
