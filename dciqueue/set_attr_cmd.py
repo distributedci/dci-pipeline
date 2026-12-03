@@ -15,12 +15,11 @@
 
 """ """
 
-import json
 import logging
 import os
 import sys
 
-from dciqueue import attrs, lib
+from dciqueue import assignment, attrs, lib
 
 log = logging.getLogger(__name__)
 
@@ -40,9 +39,12 @@ def register_command(subparsers):
     parser.add_argument("resource", nargs="?", help="Name of the resource")
     parser.add_argument(
         "assignments",
-        metavar="key=value",
+        metavar="ASSIGNMENT",
         nargs="*",
-        help="Attribute assignment, or a JSON object of them",
+        help=(
+            "Either one strict JSON object of typed attributes, @file or "
+            "@- to read it from a file or standard input, or key=value pairs"
+        ),
     )
     parser.add_argument(
         "--all",
@@ -75,39 +77,74 @@ def error(msg):
     return 1
 
 
+def _decode_object(kind, argument):
+    """Decode one non-pair assignment argument into typed values."""
+    if kind == assignment.JSON:
+        text = argument
+    else:
+        text = assignment.read_object(argument)
+    return assignment.validate_payload(assignment.parse_object(text))
+
+
+def _parse_pair(argument):
+    """Decode one key=value assignment with the dci-queue value dialect."""
+    key, sep, raw = argument.partition("=")
+    if not sep:
+        # A token without '=' may still be a JSON scalar or array, which is
+        # refused for its shape, or plain text, which is refused for lacking
+        # the '@' that would have made it a file.
+        try:
+            decoded = assignment.parse_object(argument)
+        except ValueError:
+            raise ValueError(
+                "%s is neither a key=value pair nor a JSON object: "
+                "prepend @ to read it as a file" % argument
+            )
+        if isinstance(decoded, list):
+            raise ValueError(assignment.OBJECT_SHAPE)
+        if not isinstance(decoded, dict):
+            raise ValueError(assignment.SCALAR_SHAPE)
+        raise ValueError(
+            "%s is neither a key=value pair nor a JSON object: "
+            "prepend @ to read it as a file" % argument
+        )
+    if key == "":
+        raise ValueError("%s has an empty key" % argument)
+    try:
+        return key, attrs.parse_value(raw)
+    except ValueError as excp:
+        raise ValueError("Invalid value for %s: %s" % (key, excp))
+
+
 def parse_assignments(arguments):
     """Return the typed values described by the command line arguments.
 
-    An argument starting with an opening brace is a JSON object holding
-    already typed values, while anything else is a key=value assignment
-    read by the dci-queue value dialect.
+    The arguments hold either exactly one JSON object (from the command
+    line, an ``@file`` or ``@-`` for standard input) or a list of
+    key=value pairs read by the dci-queue value dialect. Mixing the two
+    forms is refused so that a value is never typed two different ways.
     """
-    values = {}
+    object_arguments = []
+    pair_arguments = []
     for argument in arguments:
-        if argument.startswith("{"):
-            try:
-                decoded = json.loads(argument)
-            except ValueError as excp:
-                raise ValueError("Invalid JSON object %s: %s" % (argument, excp))
-            if not isinstance(decoded, dict):
-                raise ValueError("%s is not a JSON object" % argument)
-            for key, value in decoded.items():
-                if key == "":
-                    raise ValueError("%s has an empty key" % argument)
-                try:
-                    values[key] = attrs.validate_value(value)
-                except ValueError as excp:
-                    raise ValueError("Invalid value for %s: %s" % (key, excp))
-            continue
-        key, sep, raw = argument.partition("=")
-        if not sep:
-            raise ValueError("%s is not a key=value assignment" % argument)
-        if key == "":
-            raise ValueError("%s has an empty key" % argument)
-        try:
-            values[key] = attrs.parse_value(raw)
-        except ValueError as excp:
-            raise ValueError("Invalid value for %s: %s" % (key, excp))
+        kind = assignment.classify(argument)
+        if kind == assignment.PAIRS:
+            pair_arguments.append(argument)
+        else:
+            object_arguments.append((kind, argument))
+    if object_arguments and pair_arguments:
+        raise ValueError(
+            "an assignment is either one JSON object or key=value pairs, "
+            "not both: put every attribute in the object"
+        )
+    if len(object_arguments) > 1:
+        raise ValueError("only one JSON object assignment is accepted")
+    if object_arguments:
+        return _decode_object(*object_arguments[0])
+    values = {}
+    for argument in pair_arguments:
+        key, value = _parse_pair(argument)
+        values[key] = value
     return values
 
 
@@ -137,7 +174,12 @@ def apply_attrs(top_dir, pool, resource, values, unset, clear):
 
 
 def looks_like_assignment(argument):
-    return argument.startswith("{") or "=" in argument
+    """Tell an assignment argument apart from a resource name.
+
+    A resource name can hold none of these openers nor a '=', so a token
+    carrying one is always an assignment and never a resource.
+    """
+    return argument.startswith(("{", "@", "[", "/", ".")) or "=" in argument
 
 
 def validate_resource_name(name):
@@ -203,9 +245,7 @@ def execute_command(args):
     if clear and args.unset:
         return error("--clear cannot be used with --unset")
     if not assignments and not args.unset and not clear:
-        return error(
-            "At least one key=value assignment, --unset or --clear is required"
-        )
+        return error("At least one assignment, --unset or --clear is required")
     try:
         values = parse_assignments(assignments)
     except ValueError as excp:

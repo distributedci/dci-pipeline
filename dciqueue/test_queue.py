@@ -13,6 +13,7 @@
 # WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 # License for the specific language governing permissions and limitations
 
+import inspect
 import io
 import json
 import multiprocessing
@@ -26,7 +27,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from dciqueue import attrs, lib, main, run_cmd, schedule_cmd
+from dciqueue import assignment, attrs, lib, main, run_cmd, schedule_cmd
 
 
 def set_attr_worker(top_dir, pool, resource, assignment):
@@ -1332,6 +1333,39 @@ fi
             rc = main.main(["dci-queue", "set-attr"] + [str(arg) for arg in arguments])
             return rc, buf.getvalue()
 
+    def set_attr_result(self, *arguments, stdin=None):
+        """Run set-attr and return the exit code, stdout and stderr.
+
+        ``stdin`` feeds an ``@-`` assignment argument when given.
+        """
+        stdout = io.StringIO()
+        stderr = io.StringIO()
+        argv = ["dci-queue", "set-attr"] + [str(arg) for arg in arguments]
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            if stdin is None:
+                rc = main.main(argv)
+            else:
+                with patch("sys.stdin", io.StringIO(stdin)):
+                    rc = main.main(argv)
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def assert_refused(self, *arguments, message, stdin=None):
+        """Assert that set-attr fails with the exact refusal line.
+
+        A dynamically suffixed message (a parser or OS error detail) is
+        matched by prefix so that the fixed part is still asserted
+        verbatim.
+        """
+        rc, output, stderr = self.set_attr_result(*arguments, stdin=stdin)
+        self.assertEqual(rc, 1)
+        self.assertEqual(output, "")
+        lines = stderr.splitlines()
+        self.assertTrue(
+            any(line == message or line.startswith(message) for line in lines),
+            "%r not found in %r" % (message, lines),
+        )
+        return stderr
+
     def available_snapshot(self, pool):
         path = os.path.join(self.queue_dir, "available", pool)
         snapshot = {}
@@ -1381,9 +1415,16 @@ fi
 
     def test_set_attr_merges_with_existing_values(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
-        for assignment in ("has_radio=true", "ptp=true", "fec=false", "version=4.18.6"):
+        for assignment_value in (
+            "has_radio=true",
+            "ptp=true",
+            "fec=false",
+            "version=4.18.6",
+        ):
             self.assertEqual(
-                main.main(["dci-queue", "set-attr", "sno", "server05-sno", assignment]),
+                main.main(
+                    ["dci-queue", "set-attr", "sno", "server05-sno", assignment_value]
+                ),
                 0,
             )
         self.assertEqual(
@@ -1492,11 +1533,19 @@ fi
 
     def test_set_attr_rejects_invalid_assignments(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
-        for assignment in ("has_radio", "=true", "has_radio=", "ptp=inf", "fec=nan"):
+        for assignment_value in (
+            "has_radio",
+            "=true",
+            "has_radio=",
+            "ptp=inf",
+            "fec=nan",
+        ):
             self.assertEqual(
-                main.main(["dci-queue", "set-attr", "sno", "server05-sno", assignment]),
+                main.main(
+                    ["dci-queue", "set-attr", "sno", "server05-sno", assignment_value]
+                ),
                 1,
-                assignment,
+                assignment_value,
             )
             self.doesnt_exist("attr", "sno", "server05-sno")
         self.assertEqual(
@@ -1599,6 +1648,246 @@ fi
         self.assertEqual(
             self.stored_attrs("sno", "sno1"), {"has_radio": True, "cpu": 4.18}
         )
+
+    def test_set_attr_json_object_preserves_types(self):
+        self.add_pool_with_resources("sno", "sno1")
+        rc, _ = self.set_attr(
+            "sno",
+            "sno1",
+            '{"version": "4.18.6", "cpu": 4.18, "build": "0012", '
+            '"has_radio": true, "count": 3}',
+        )
+        self.assertEqual(rc, 0)
+        stored = self.stored_attrs("sno", "sno1")
+        self.assertEqual(
+            stored,
+            {
+                "version": "4.18.6",
+                "cpu": 4.18,
+                "build": "0012",
+                "has_radio": True,
+                "count": 3,
+            },
+        )
+        self.assertIsInstance(stored["build"], str)
+        self.assertIsInstance(stored["cpu"], float)
+        self.assertIs(stored["has_radio"], True)
+
+    def test_set_attr_pairs_typing_contrasts_with_the_object_form(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        self.assertEqual(self.set_attr("sno", "sno1", "build=0012", "cpu=4.18")[0], 0)
+        self.assertEqual(
+            self.set_attr("sno", "sno2", '{"build": "0012", "cpu": "4.18"}')[0],
+            0,
+        )
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {"build": 12, "cpu": 4.18})
+        self.assertEqual(
+            self.stored_attrs("sno", "sno2"),
+            {"build": "0012", "cpu": "4.18"},
+        )
+
+    def test_set_attr_reads_a_json_object_from_a_file(self):
+        self.add_pool_with_resources("sno", "sno1")
+        path = os.path.join(self.queue_dir, "assignment.json")
+        with open(path, "w") as fd:
+            fd.write('{"cpu": 4.18, "has_radio": true}')
+        rc, _, stderr = self.set_attr_result("sno", "sno1", "@" + path)
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(
+            self.stored_attrs("sno", "sno1"), {"cpu": 4.18, "has_radio": True}
+        )
+
+    def test_set_attr_reads_a_json_object_from_stdin(self):
+        self.add_pool_with_resources("sno", "sno1")
+        rc, _, stderr = self.set_attr_result(
+            "sno", "sno1", "@-", stdin='{"cpu": 4.18, "has_radio": true}'
+        )
+        self.assertEqual(rc, 0, stderr)
+        self.assertEqual(
+            self.stored_attrs("sno", "sno1"), {"cpu": 4.18, "has_radio": True}
+        )
+
+    def test_set_attr_object_then_pair_keeps_each_type(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assertEqual(
+            self.set_attr("sno", "sno1", '{"build": "0012", "cpu": 4.18}')[0],
+            0,
+        )
+        self.assertEqual(self.set_attr("sno", "sno1", "ptp=true")[0], 0)
+        stored = self.stored_attrs("sno", "sno1")
+        self.assertEqual(stored, {"build": "0012", "cpu": 4.18, "ptp": True})
+        self.assertIsInstance(stored["build"], str)
+        self.assertIsInstance(stored["cpu"], float)
+        self.assertIs(stored["ptp"], True)
+
+    def test_set_attr_refuses_a_json_array(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assert_refused("sno", "sno1", "[1, 2]", message=assignment.OBJECT_SHAPE)
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_a_bare_scalar(self):
+        self.add_pool_with_resources("sno", "sno1")
+        for argument in ("5", "true", "null", '"text"'):
+            self.assert_refused(
+                "sno", "sno1", argument, message=assignment.SCALAR_SHAPE
+            )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_nested_values(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            '{"a": {"b": 1}}',
+            message="attribute a holds an object: objects are not storable",
+        )
+        self.assert_refused(
+            "sno",
+            "sno1",
+            '{"a": [1, 2]}',
+            message="attribute a holds an array: arrays are not storable",
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_non_finite_numbers(self):
+        self.add_pool_with_resources("sno", "sno1")
+        for literal in ("NaN", "Infinity", "-Infinity"):
+            self.assert_refused(
+                "sno",
+                "sno1",
+                '{"a": %s}' % literal,
+                message="non-finite numbers are not portable JSON: %s" % literal,
+            )
+        self.assert_refused(
+            "sno",
+            "sno1",
+            '{"a": 1e999}',
+            message=(
+                "attribute a is a non-finite number: "
+                "non-finite numbers are not portable JSON"
+            ),
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_a_null_value(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            '{"a": null}',
+            message="attribute a is null: omit the key to leave it unset",
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_a_duplicate_key(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            '{"a": 1, "a": 2}',
+            message="duplicate attribute name 'a' in the JSON object",
+        )
+        path = os.path.join(self.queue_dir, "duplicate.json")
+        with open(path, "w") as fd:
+            fd.write('{"a": 1, "a": 2}')
+        self.assert_refused(
+            "sno",
+            "sno1",
+            "@" + path,
+            message="duplicate attribute name 'a' in the JSON object",
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_yaml_only_syntax(self):
+        self.add_pool_with_resources("sno", "sno1")
+        for argument in ('{"a": 1,}', '{"a": 1} # comment', "{'a': 1}"):
+            self.assert_refused(
+                "sno",
+                "sno1",
+                argument,
+                message="only strict JSON is accepted (YAML is not supported)",
+            )
+        path = os.path.join(self.queue_dir, "assignment.yaml")
+        with open(path, "w") as fd:
+            fd.write("a: 1\n")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            "@" + path,
+            message="only strict JSON is accepted (YAML is not supported)",
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_a_bare_path(self):
+        self.add_pool_with_resources("sno", "sno1")
+        for path in ("/tmp/assignment.json", "./assignment.json"):
+            self.assert_refused(
+                "sno",
+                "sno1",
+                path,
+                message="%s is a path: prepend @ to read it as a file" % path,
+            )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_an_unreadable_file(self):
+        self.add_pool_with_resources("sno", "sno1")
+        path = os.path.join(self.queue_dir, "missing.json")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            "@" + path,
+            message="Unable to read the assignment file %s: " % path,
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_mixed_object_and_pair_forms(self):
+        self.add_pool_with_resources("sno", "sno1")
+        message = (
+            "an assignment is either one JSON object or key=value pairs, "
+            "not both: put every attribute in the object"
+        )
+        self.assert_refused("sno", "sno1", '{"a": 1}', "b=2", message=message)
+        self.assert_refused("sno", "sno1", "b=2", '{"a": 1}', message=message)
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_an_empty_object(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            "{}",
+            message="the JSON object is empty: there is nothing to write",
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_set_attr_refuses_two_json_objects(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            '{"a": 1}',
+            '{"b": 2}',
+            message="only one JSON object assignment is accepted",
+        )
+        self.doesnt_exist("attr", "sno", "sno1")
+
+    def test_assignment_classify_and_strict_stdlib_json(self):
+        self.assertEqual(assignment.classify('{"a": 1}'), assignment.JSON)
+        self.assertEqual(assignment.classify("@file"), assignment.FILE)
+        self.assertEqual(assignment.classify("@-"), assignment.STDIN)
+        self.assertEqual(assignment.classify("a=1"), assignment.PAIRS)
+        with self.assertRaises(ValueError):
+            assignment.classify("[1]")
+        with self.assertRaises(ValueError):
+            assignment.classify("/tmp/assignment.json")
+        # the module relies on the standard library JSON parser only
+        source = inspect.getsource(assignment)
+        self.assertNotIn("import yaml", source)
+        self.assertNotIn("yaml.safe_load", source)
+        self.assertNotIn("yaml.load", source)
+        for text in ('{"a": 1,}', '{"a": 1} # comment', "a: 1"):
+            with self.assertRaises(ValueError):
+                assignment.parse_object(text)
 
     def test_set_all_reports_the_single_updated_resource(self):
         self.add_pool_with_resources("sno", "sno1")
@@ -1720,7 +2009,7 @@ fi
                 {"has_radio": True, "installed": False},
             )
         rc, output = self.set_attr(
-            "sno", "--all", "--clear", '{"has_radio": true}', "y=2"
+            "sno", "--all", "--clear", '{"has_radio": true, "y": 2}'
         )
         self.assertEqual(rc, 0)
         self.assertEqual(output.splitlines()[0], "2 resources updated: sno1 sno2")
