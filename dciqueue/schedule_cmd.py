@@ -21,7 +21,7 @@ import os
 import sys
 import time
 
-from dciqueue import lib, run_cmd
+from dciqueue import lib, pool_spec, run_cmd
 
 if sys.version_info[0] == 2:
     FileNotFoundError = IOError
@@ -78,7 +78,30 @@ def register_command(subparsers):
     return COMMAND
 
 
+def parse_pool_specs(args):
+    """Parse the positional pool and every extra pool before any queue write.
+
+    Raises ValueError naming the offending part and quoting the whole
+    specification, which execute_command() turns into a diagnostic.
+    """
+    return [pool_spec.parse(spec) for spec in [args.pool] + list(args.extra_pool)]
+
+
 def execute_command(args):
+    try:
+        specs = parse_pool_specs(args)
+    except ValueError as excp:
+        lib.error(str(excp))
+        return 1
+
+    # Only the bare pool name flows downstream: the requirements are a
+    # property of the job, not part of the name of any pool on disk.
+    primary = specs[0]
+    extra_specs = specs[1:]
+    requirements = {spec.pool: spec.requirements for spec in specs if spec.requirements}
+    args.pool = primary.pool
+    args.extra_pool = [spec.pool for spec in extra_specs]
+
     if not lib.check_pool(args.top_dir, args.pool):
         return 1
 
@@ -139,6 +162,7 @@ def execute_command(args):
                     "remove_reason": remove_reason,
                     "priority": args.priority,
                     "extra_pools": args.extra_pool,
+                    "requirements": requirements,
                 },
                 f,
             )

@@ -21,7 +21,7 @@ import os
 import subprocess
 import sys
 
-from dciqueue import lib, remove_resource_cmd
+from dciqueue import attrs, lib, pool_spec, remove_resource_cmd
 
 if sys.version_info[0] == 2:
     FileNotFoundError = OSError
@@ -73,11 +73,16 @@ def execute_command(args):
                 data = json.load(f)
 
             log.debug("Checking command %s" % data)
+            # A job only states values; a resource that does not carry them
+            # is simply not a candidate, so the job keeps waiting.
+            requirements = data.get("requirements", {})
 
             # Check if extra resources are available BEFORE booking any resources
             extra_resources_available = True
             for pool in data["extra_pools"]:
-                if not has_available_resource(args.top_dir, pool):
+                if not has_available_resource(
+                    args.top_dir, pool, requirements.get(pool)
+                ):
                     log.debug("No available resource in pool %s" % pool)
                     extra_resources_available = False
                     break
@@ -91,7 +96,9 @@ def execute_command(args):
             # Keep booking and its .exec record together. Parent removal cannot
             # restore a child between taking its link and recording its booking.
             with lib.resource_lock(args.top_dir):
-                res = _book_resource(args.top_dir, args.pool)
+                res = _book_resource(
+                    args.top_dir, args.pool, requirements.get(args.pool)
+                )
                 if res is None:
                     log.debug("No available resource anymore in pool %s" % args.pool)
                     break
@@ -99,7 +106,9 @@ def execute_command(args):
 
                 extra_booking_failed = False
                 for pool in data["extra_pools"]:
-                    extra_res = _book_resource(args.top_dir, pool)
+                    extra_res = _book_resource(
+                        args.top_dir, pool, requirements.get(pool)
+                    )
                     if extra_res is None:
                         log.debug("No available resource anymore in pool %s" % pool)
                         for name, booked_pool in booked_resources:
@@ -261,14 +270,24 @@ def book_resource(top_dir, pool):
         return _book_resource(top_dir, pool)
 
 
-def _book_resource(top_dir, pool):
-    """Book a resource while holding the resource lock."""
+def _book_resource(top_dir, pool, requirements=None):
+    """Book a resource while holding the resource lock.
+
+    A resource is a candidate only when it carries every value the job
+    states. Comparing names is the whole test: no name is interpreted, so a
+    misspelt requirement matches nothing and the job keeps waiting.
+    """
     available_dir = os.path.join(top_dir, "available", pool)
     for res in os.listdir(available_dir):
         filename = os.path.join(available_dir, res)
-        if os.path.islink(filename) and os.path.exists(filename):
-            os.unlink(filename)
-            return res
+        if not (os.path.islink(filename) and os.path.exists(filename)):
+            continue
+        if requirements and not pool_spec.satisfies(
+            attrs.load_attrs(top_dir, pool, res), requirements
+        ):
+            continue
+        os.unlink(filename)
+        return res
     return None
 
 
@@ -319,19 +338,22 @@ def peek_next_command(args):
     return to_exec, index
 
 
-def has_available_resource(top_dir, pool):
-    """Check if there's at least one available resource in the pool."""
+def has_available_resource(top_dir, pool, requirements=None):
+    """Check if there's at least one available resource meeting the values."""
     available_dir = os.path.join(top_dir, "available", pool)
     if not os.path.exists(available_dir):
         return False
 
-    resources = [
-        f
-        for f in os.listdir(available_dir)
-        if os.path.islink(os.path.join(available_dir, f))
-        and os.path.exists(os.path.join(available_dir, f))
-    ]
-    return len(resources) > 0
+    for name in os.listdir(available_dir):
+        link = os.path.join(available_dir, name)
+        if not (os.path.islink(link) and os.path.exists(link)):
+            continue
+        if requirements and not pool_spec.satisfies(
+            attrs.load_attrs(top_dir, pool, name), requirements
+        ):
+            continue
+        return True
+    return False
 
 
 def get_command(args, expected_idx=None):

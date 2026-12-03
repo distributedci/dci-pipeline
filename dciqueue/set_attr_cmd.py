@@ -18,9 +18,8 @@
 import json
 import logging
 import os
-import sys
 
-from dciqueue import assignment, attrs, lib
+from dciqueue import assignment, attrs, lib, pool_spec
 
 log = logging.getLogger(__name__)
 
@@ -77,12 +76,6 @@ def register_command(subparsers):
     return COMMAND
 
 
-def error(msg):
-    log.error(msg)
-    print(msg, file=sys.stderr)
-    return 1
-
-
 def _decode_object(kind, argument):
     """Decode one non-pair assignment argument into typed values."""
     if kind == assignment.JSON:
@@ -92,36 +85,6 @@ def _decode_object(kind, argument):
     return assignment.validate_payload(assignment.parse_object(text))
 
 
-def _parse_pair(argument):
-    """Decode one key=value assignment with the dci-queue value dialect."""
-    key, sep, raw = argument.partition("=")
-    if not sep:
-        # A token without '=' may still be a JSON scalar or array, which is
-        # refused for its shape, or plain text, which is refused for lacking
-        # the '@' that would have made it a file.
-        try:
-            decoded = assignment.parse_object(argument)
-        except ValueError:
-            raise ValueError(
-                "%s is neither a key=value pair nor a JSON object: "
-                "prepend @ to read it as a file" % argument
-            )
-        if isinstance(decoded, list):
-            raise ValueError(assignment.OBJECT_SHAPE)
-        if not isinstance(decoded, dict):
-            raise ValueError(assignment.SCALAR_SHAPE)
-        raise ValueError(
-            "%s is neither a key=value pair nor a JSON object: "
-            "prepend @ to read it as a file" % argument
-        )
-    if key == "":
-        raise ValueError("%s has an empty key" % argument)
-    try:
-        return key, attrs.parse_value(raw)
-    except ValueError as excp:
-        raise ValueError("Invalid value for %s: %s" % (key, excp))
-
-
 def parse_assignments(arguments):
     """Return the typed values described by the command line arguments.
 
@@ -129,6 +92,9 @@ def parse_assignments(arguments):
     line, an ``@file`` or ``@-`` for standard input) or a list of
     key=value pairs read by the dci-queue value dialect. Mixing the two
     forms is refused so that a value is never typed two different ways.
+    The key=value form is parsed by pool_spec so that a malformed
+    assignment is refused with the very wording a malformed pool
+    specification gets.
     """
     object_arguments = []
     pair_arguments = []
@@ -147,11 +113,7 @@ def parse_assignments(arguments):
         raise ValueError("only one JSON object assignment is accepted")
     if object_arguments:
         return _decode_object(*object_arguments[0])
-    values = {}
-    for argument in pair_arguments:
-        key, value = _parse_pair(argument)
-        values[key] = value
-    return values
+    return pool_spec.parse_assignments(pair_arguments)
 
 
 def apply_attrs(top_dir, pool, resource, values, unset, clear):
@@ -241,22 +203,28 @@ def execute_command(args):
         resource = assignments.pop(0)
     if args.all_resources:
         if resource is not None:
-            return error("--all cannot be used with a resource name")
+            lib.error("--all cannot be used with a resource name")
+            return 1
     elif resource is None:
-        return error("A resource name is required")
+        lib.error("A resource name is required")
+        return 1
     else:
         try:
             validate_resource_name(resource)
         except ValueError as excp:
-            return error(str(excp))
+            lib.error(str(excp))
+            return 1
     if clear and args.unset:
-        return error("--clear cannot be used with --unset")
+        lib.error("--clear cannot be used with --unset")
+        return 1
     if not assignments and not args.unset and not clear:
-        return error("At least one assignment, --unset or --clear is required")
+        lib.error("At least one assignment, --unset or --clear is required")
+        return 1
     try:
         values = parse_assignments(assignments)
     except ValueError as excp:
-        return error(str(excp))
+        lib.error(str(excp))
+        return 1
     if args.all_resources:
         resources = pool_resources(args.top_dir, args.pool)
     else:
@@ -323,7 +291,8 @@ def execute_command(args):
             for entry in entries:
                 print_removed_report(entry, args.all_resources)
     if failure is not None:
-        return error(failure)
+        lib.error(failure)
+        return 1
     return 0
 
 

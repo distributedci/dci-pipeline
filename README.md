@@ -1460,6 +1460,46 @@ Two decisions are worth knowing:
   to a pool whose resources received a bulk change carries nothing, stays
   idle, and is not reported by a later bulk call until it is written itself.
 
+### Pool specifications and requirements
+
+A job can state the attribute values it needs by writing them after the pool
+name, separated by a `+`, with a `,` between the values. Extra pools given
+with `-e` accept the same form:
+
+```ShellSession
+$ dci-queue schedule 'sno+ptp=true' dci-pipeline my-pipeline.yml
+$ dci-queue schedule -e 'aux+fec=false' 'sno+ptp=true,installed=true' \
+    dci-pipeline my-pipeline.yml
+```
+
+Only a resource carrying every stated value is booked, so a job whose
+requirement matches nothing stays in the queue until a matching resource
+becomes available. The requirements are recorded with the job, and the bare
+pool name is what names the pool on disk and in every other command.
+
+A malformed specification is refused when the command line is parsed, before
+anything is written in the queue, with a message naming the offending part and
+quoting the whole specification:
+
+```ShellSession
+$ dci-queue schedule 'sno+has_radio' ...
+Invalid pool specification 'sno+has_radio': attribute 'has_radio' is missing '='
+$ dci-queue schedule 'sno+installed=' ...
+Invalid pool specification 'sno+installed=': attribute 'installed' has an empty value
+$ dci-queue schedule 'sno+has_radio=true,,ptp=true' ...
+Invalid pool specification 'sno+has_radio=true,,ptp=true': attribute '' is empty
+$ dci-queue schedule 'sno+cpu=inf' ...
+Invalid pool specification 'sno+cpu=inf': attribute 'cpu' has an invalid value: non finite value
+```
+
+`set-attr` uses the same wording for its assignments. No name is reserved and
+no naming convention is required or recommended: any syntactically valid name
+is accepted, an unknown name is just a new name, and two writers may define the
+same name differently. The queue never compares a name against a list of
+names, so a misspelt requirement is not reported: it matches nothing and the
+job waits silently. Use `dci-queue list <pool>` and `dci-queue show-attr` to
+see what the resources of a pool actually carry.
+
 ### Interactions with dci-pipeline-check and dci-pipeline-schedule
 
 When `dci-pipeline-check` and `dci-pipeline-schedule` are used in
