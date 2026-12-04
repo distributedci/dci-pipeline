@@ -110,6 +110,19 @@ def is_scalar(value):
 
 
 def attr_path(top_dir, pool, resource):
+    """Return the path of the attribute store of a resource.
+
+    This helper must never be called from a removal or cleanup path:
+    removing a resource (soft, forced, scheduled, or cascading from a
+    parent), cleaning a stale execution and adding a resource back all
+    leave the store untouched, so that a resource removed by mistake
+    still carries its declared values when it is added back. Only an
+    explicit set-attr write may change or erase a declared value.
+
+    The store is keyed by pool and resource and outlives the resource
+    marker. Removing a pool is the only operation that deletes stores,
+    and it deletes the stores of that pool only.
+    """
     return os.path.join(top_dir, "attr", pool, resource)
 
 

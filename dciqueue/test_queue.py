@@ -1374,6 +1374,21 @@ fi
                 snapshot[name] = fd.read()
         return snapshot
 
+    def attr_snapshot(self, pool):
+        """Return the byte content of every store file of a pool."""
+        path = os.path.join(self.queue_dir, "attr", pool)
+        if not os.path.isdir(path):
+            return None
+        snapshot = {}
+        for name in sorted(os.listdir(path)):
+            with open(os.path.join(path, name), "rb") as fd:
+                snapshot[name] = fd.read()
+        return snapshot
+
+    def declare(self, pool, resource, *assignments):
+        rc, output = self.set_attr(pool, resource, *assignments)
+        self.assertEqual(rc, 0, output)
+
     def test_add_pool_creates_attr_store(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
         self.dir_exists("attr", "sno")
@@ -2122,6 +2137,262 @@ fi
         self.assertEqual(attrs.format_value(12), "12")
         self.assertEqual(attrs.format_value(4.18), "4.18")
         self.assertEqual(attrs.format_value("0012"), '"0012"')
+
+    # A declared value must outlive every resource removal path and every
+    # cleanup path: a resource removed by mistake keeps its declared values
+    # when it is added back. Each test below compares whole-pool snapshots
+    # before and after the operation, which proves both that nothing was
+    # rewritten and that no store or temporary file appeared.
+
+    def test_soft_removal_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "has_radio=true")
+        before = self.attr_snapshot("sno")
+        self.assertEqual(
+            main.main(
+                [
+                    "dci-queue",
+                    "remove-resource",
+                    "sno",
+                    "server06-sno",
+                    "hardware maintenance",
+                ]
+            ),
+            0,
+        )
+        self.doesnt_exist("pool", "sno", "server06-sno")
+        self.doesnt_exist("available", "sno", "server06-sno")
+        self.file_exists("reason", "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+        )
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertIs(self.stored_attrs("sno", "server06-sno")["has_radio"], True)
+        rc, output = self.show_attr("sno", "server06-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "has_radio = true\n")
+
+    def test_forced_removal_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "ptp=true")
+        before = self.attr_snapshot("sno")
+        self.assertEqual(
+            main.main(
+                ["dci-queue", "remove-resource", "-f", "sno", "server06-sno", "gone"]
+            ),
+            0,
+        )
+        for directory in ("pool", "available", "reason"):
+            self.doesnt_exist(directory, "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+        )
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertIs(self.stored_attrs("sno", "server06-sno")["ptp"], True)
+
+    def test_forced_removal_after_soft_removal_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "fec=true")
+        before = self.attr_snapshot("sno")
+        self.assertEqual(
+            main.main(
+                ["dci-queue", "remove-resource", "sno", "server06-sno", "reserved"]
+            ),
+            0,
+        )
+        self.file_exists("reason", "sno", "server06-sno")
+        self.assertEqual(
+            main.main(
+                ["dci-queue", "remove-resource", "-f", "sno", "server06-sno", "purged"]
+            ),
+            0,
+        )
+        for directory in ("pool", "available", "reason"):
+            self.doesnt_exist(directory, "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+        )
+        self.assertIs(self.stored_attrs("sno", "server06-sno")["fec"], True)
+
+    @patch.dict(os.environ, {"TMUX": ""})
+    def test_parent_removal_keeps_child_declared_values(self):
+        for pool in ("A", "B"):
+            self.assertEqual(main.main(["dci-queue", "add-pool", "-n", pool]), 0)
+        self.assertEqual(main.main(["dci-queue", "add-resource", "A", "a"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "B", "a1", "--parent", "A/a"]), 0
+        )
+        self.declare("A", "a", "ptp=true")
+        self.declare("B", "a1", "has_radio=true")
+        before_a = self.attr_snapshot("A")
+        before_b = self.attr_snapshot("B")
+        self.assertEqual(
+            main.main(["dci-queue", "remove-resource", "A", "a", "redeploy"]), 0
+        )
+        self.doesnt_exist("available", "A", "a")
+        self.doesnt_exist("available", "B", "a1")
+        self.assertTrue(lib.read_reason(self.queue_dir, "B", "a1")["removed_by_parent"])
+        self.assertEqual(self.attr_snapshot("A"), before_a)
+        self.assertEqual(self.attr_snapshot("B"), before_b)
+        self.assertEqual(main.main(["dci-queue", "add-resource", "A", "a"]), 0)
+        self.link_exists("available", "A", "a")
+        self.link_exists("available", "B", "a1")
+        self.assertEqual(self.attr_snapshot("A"), before_a)
+        self.assertEqual(self.attr_snapshot("B"), before_b)
+        self.assertIs(self.stored_attrs("A", "a")["ptp"], True)
+        self.assertIs(self.stored_attrs("B", "a1")["has_radio"], True)
+
+    @patch.dict(os.environ, {"TMUX": ""})
+    def test_scheduled_removal_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "fec=true")
+        before = self.attr_snapshot("sno")
+        self.assertEqual(
+            main.main(
+                [
+                    "dci-queue",
+                    "schedule",
+                    "-r",
+                    "sno",
+                    "--",
+                    "bash",
+                    "-c",
+                    "echo @RESOURCE",
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(main.main(["dci-queue", "run", "sno"]), 0)
+        self.doesnt_exist("pool", "sno", "server06-sno")
+        self.doesnt_exist("available", "sno", "server06-sno")
+        self.assertEqual(
+            lib.read_reason(self.queue_dir, "sno", "server06-sno")["reason"],
+            schedule_cmd.DEFAULT_REMOVE_REASON,
+        )
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+        )
+        self.link_exists("available", "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertIs(self.stored_attrs("sno", "server06-sno")["fec"], True)
+
+    def test_scheduled_force_removal_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "ptp=true")
+        before = self.attr_snapshot("sno")
+        self.assertEqual(
+            main.main(
+                [
+                    "dci-queue",
+                    "schedule",
+                    "--force-remove-resource",
+                    "sno",
+                    "echo",
+                    "@RESOURCE",
+                ]
+            ),
+            0,
+        )
+        self.assertEqual(main.main(["dci-queue", "run", "sno"]), 0)
+        for directory in ("pool", "available", "reason"):
+            self.doesnt_exist(directory, "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+        )
+        self.assertIs(self.stored_attrs("sno", "server06-sno")["ptp"], True)
+
+    def test_clean_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "installed=true")
+        os.unlink(os.path.join(self.queue_dir, "available", "sno", "server06-sno"))
+        self.doesnt_exist("available", "sno", "server06-sno")
+        execfile = os.path.join(self.queue_dir, "queue", "sno", "1234" + run_cmd.EXT)
+        with open(execfile, "w") as fd:
+            json.dump({"resource": "server06-sno", "pid": 123456}, fd)
+        before = self.attr_snapshot("sno")
+        self.assertEqual(main.main(["dci-queue", "clean", "sno"]), 0)
+        self.doesnt_exist("queue", "sno", "1234" + run_cmd.EXT)
+        self.file_exists("available", "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        rc, output = self.show_attr("sno", "server06-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "installed = true\n")
+
+    def test_run_failure_keeps_declared_values(self):
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.declare("sno", "server06-sno", "has_radio=true")
+        before = self.attr_snapshot("sno")
+        self.assertEqual(
+            main.main(["dci-queue", "schedule", "sno", "no-such-command", "@RESOURCE"]),
+            0,
+        )
+        self.assertEqual(main.main(["dci-queue", "run", "sno"]), 0)
+        self.doesnt_exist("queue", "sno", "1" + run_cmd.EXT)
+        self.file_exists("available", "sno", "server06-sno")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertIs(self.stored_attrs("sno", "server06-sno")["has_radio"], True)
+
+    def test_remove_pool_deletes_only_its_own_attribute_stores(self):
+        """Removing a pool deletes its own attribute stores and no other.
+
+        The deletion is intentional and asserted: the store is keyed by
+        pool, so removing a pool is the only operation that erases
+        declared values, and it never touches the stores of another pool.
+        """
+        self.add_pool_with_resources("sno", "server06-sno")
+        self.add_pool_with_resources("ptp", "server07-ptp")
+        self.declare("sno", "server06-sno", "has_radio=true")
+        self.declare("ptp", "server07-ptp", "ptp=true")
+        self.assertIsNotNone(self.attr_snapshot("sno"))
+        ptp_before = self.attr_snapshot("ptp")
+        self.assertEqual(main.main(["dci-queue", "remove-pool", "-n", "sno"]), 0)
+        self.doesnt_exist("attr", "sno")
+        self.assertIsNone(self.attr_snapshot("sno"))
+        self.assertEqual(self.attr_snapshot("ptp"), ptp_before)
+        self.assertIs(self.stored_attrs("ptp", "server07-ptp")["ptp"], True)
+
+    def test_readd_without_a_store_creates_none(self):
+        for mode in ("soft", "force"):
+            with self.subTest(mode=mode):
+                self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+                self.assertEqual(
+                    main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+                )
+                self.assertEqual(self.attr_snapshot("sno"), {})
+                if mode == "soft":
+                    argv = [
+                        "dci-queue",
+                        "remove-resource",
+                        "sno",
+                        "server06-sno",
+                        "reserved",
+                    ]
+                else:
+                    argv = [
+                        "dci-queue",
+                        "remove-resource",
+                        "-f",
+                        "sno",
+                        "server06-sno",
+                        "gone",
+                    ]
+                self.assertEqual(main.main(argv), 0)
+                self.assertEqual(
+                    main.main(["dci-queue", "add-resource", "sno", "server06-sno"]), 0
+                )
+                self.assertEqual(self.attr_snapshot("sno"), {})
+                path = attrs.attr_path(self.queue_dir, "sno", "server06-sno")
+                self.assertFalse(os.path.exists(path), path)
+                rc, output = self.show_attr("sno", "server06-sno")
+                self.assertEqual(rc, 0)
+                self.assertEqual(
+                    output, "No declared values on the sno/server06-sno resource.\n"
+                )
 
 
 if __name__ == "__main__":
