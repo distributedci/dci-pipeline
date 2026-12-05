@@ -18,6 +18,7 @@
 import json
 import logging
 import os
+import re
 import subprocess
 import sys
 
@@ -33,6 +34,10 @@ COMMAND = "run"
 EXT = ".exec"
 RET_CODE = {}
 
+# A numbered exported variable inherited from a caller is never attributable
+# to this job, so the whole family is purged before the exports are set.
+NUMBERED_ENV_RE = re.compile(r"^DCI_QUEUE(_RES|_PARENT|_PARENT_RES)?\d+$")
+
 
 def register_command(subparsers):
     parser = subparsers.add_parser(COMMAND, help="Run a command from a pool")
@@ -47,6 +52,15 @@ def register_command(subparsers):
 
 
 def execute_command(args):
+    if "+" in args.pool:
+        msg = (
+            "Pool name '%s' is invalid: 'run' takes a bare pool name, the "
+            "requirement belongs to the scheduled job" % args.pool
+        )
+        log.error(msg)
+        print(msg, file=sys.stderr)
+        return 1
+
     if not lib.check_pool(args.top_dir, args.pool):
         return 1
 
@@ -58,13 +72,13 @@ def execute_command(args):
         booked_resources = []
 
         # First, peek at the next job to check resource requirements
-        to_exec, idx = peek_next_command(args)
+        to_exec, idx = peek_next_command(args, skipped_jobs)
 
         if not to_exec:
             log.debug("No command to run in pool %s" % args.pool)
             break
         else:
-            # Check if we've already skipped this job to avoid infinite loop
+            # Defensive only: peek_next_command already hides skipped jobs.
             if idx in skipped_jobs:
                 log.debug("All remaining jobs have been skipped, breaking loop")
                 break
@@ -76,6 +90,13 @@ def execute_command(args):
             # A job only states values; a resource that does not carry them
             # is simply not a candidate, so the job keeps waiting.
             requirements = data.get("requirements", {})
+
+            # A job whose requirements cannot be used must not abort the whole
+            # pool: skip it with a warning and keep scanning the queue.
+            if not isinstance(requirements, dict):
+                log.warning("Skipping job %s: unreadable requirements", idx)
+                skipped_jobs.add(idx)
+                continue
 
             # Check if extra resources are available BEFORE booking any resources
             extra_resources_available = True
@@ -101,7 +122,8 @@ def execute_command(args):
                 )
                 if res is None:
                     log.debug("No available resource anymore in pool %s" % args.pool)
-                    break
+                    skipped_jobs.add(idx)
+                    continue
                 booked_resources.append((res, args.pool))
 
                 extra_booking_failed = False
@@ -166,12 +188,15 @@ def execute_command(args):
                 log.info("Running command %s (wd: %s)" % (data["cmd"], data["wd"]))
                 os.chdir(data["wd"])
                 job_env = os.environ.copy()
-                job_env["DCI_QUEUE"] = args.pool
-                job_env["DCI_QUEUE_RES"] = res
+                # Derive everything from the actual booking pair, never from
+                # the command line, so a selector can never reach a job.
+                primary_res, primary_pool = booked_resources[0]
+                job_env["DCI_QUEUE"] = primary_pool
+                job_env["DCI_QUEUE_RES"] = primary_res
                 job_env["DCI_QUEUE_ID"] = str(idx)
-                job_env["DCI_QUEUE_JOBID"] = "%s.%d" % (args.pool, idx)
+                job_env["DCI_QUEUE_JOBID"] = "%s.%d" % (primary_pool, idx)
                 for key in list(job_env):
-                    if key.startswith("DCI_QUEUE_PARENT"):
+                    if key.startswith("DCI_QUEUE_PARENT") or NUMBERED_ENV_RE.match(key):
                         del job_env[key]
                 num = 1
                 for (r, p), parent in zip(booked_resources, parents):
@@ -307,8 +332,12 @@ def free_resources(resources, top_dir):
         free_resource(r, top_dir, pool)
 
 
-def peek_next_command(args):
-    """Peek at the next command without consuming it from the queue."""
+def peek_next_command(args, skipped=()):
+    """Peek at the next command without consuming it from the queue.
+
+    Indexes in ``skipped`` are ignored so that a job waiting for a matching
+    resource cannot head-of-line block a later runnable job.
+    """
     seq = lib.Seq(args)
 
     seq.lock()
@@ -319,6 +348,8 @@ def peek_next_command(args):
     pri = -1
     # first pass to find the highest priority job
     for idx in range(first, next):
+        if idx in skipped:
+            continue
         cmdfile = os.path.join(args.top_dir, "queue", args.pool, str(idx))
         if os.path.exists(cmdfile):
             log.debug("getting priority for %s" % cmdfile)

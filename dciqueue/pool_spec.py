@@ -116,6 +116,43 @@ def satisfies(declared, requirements):
     return True
 
 
+def _type_bucket(value):
+    """Return the comparison bucket of a scalar value.
+
+    Booleans are checked before numbers because ``bool`` is a subclass of
+    ``int``; the buckets are never mixed so that ``True`` never equals ``1``
+    and a text value never equals a number that looks the same.
+    """
+    if isinstance(value, bool):
+        return "bool"
+    if isinstance(value, (int, float)):
+        return "number"
+    return "text"
+
+
+def requirement_identity(requirements):
+    """Return an order-independent identity of a requirement mapping.
+
+    ``requirements`` is the ``dict`` held by :class:`PoolSpec`, whose values
+    are already typed by :func:`dciqueue.attrs.parse_value`. The identity is
+    a hashable key built from ``(name, bucket, value)`` triples sorted by
+    name, so two mappings holding the same values in a different order share
+    one identity.
+
+    Comparing the dictionaries directly is not enough: ``dict.__eq__`` uses
+    ``==`` on values, and ``True == 1`` in Python, so ``{"ptp": True}`` would
+    compare equal to ``{"ptp": 1}``. Tagging every value with its comparison
+    bucket keeps a boolean apart from a number and a text value apart from a
+    number that looks the same, while two numeric spellings of the same
+    number still share one identity (``4 == 4.0``).
+    """
+    return tuple(
+        sorted(
+            (name, _type_bucket(value), value) for name, value in requirements.items()
+        )
+    )
+
+
 class PoolSpec(object):
     """A pool name and the attribute values a job states about it."""
 
