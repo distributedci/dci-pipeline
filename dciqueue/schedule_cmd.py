@@ -32,6 +32,19 @@ COMMAND = "schedule"
 DEFAULT_REMOVE_REASON = "Removed by scheduled job"
 
 
+def same_requirements(data, requirements):
+    """Tell whether a queued job states the same requirements as a new one.
+
+    An entry written before requirements were recorded carries no
+    ``requirements`` key: it is matched on the pool alone, so such an old
+    job is still treated as a duplicate rather than silently scheduled
+    twice.
+    """
+    if "requirements" not in data:
+        return True
+    return data["requirements"] == requirements
+
+
 def register_command(subparsers):
     parser = subparsers.add_parser(COMMAND, help="Schedule a command on a pool")
     parser.add_argument(
@@ -136,6 +149,7 @@ def execute_command(args):
                     and data["wd"] == os.getcwd()
                     and data.get("remove", False) == remove
                     and data.get("remove_reason") == remove_reason
+                    and same_requirements(data, requirements)
                 ):
                     found = True
                     break
