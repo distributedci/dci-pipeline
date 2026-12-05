@@ -1753,14 +1753,16 @@ fi
 
     def test_set_attr_refuses_text_with_a_single_quote(self):
         self.add_pool_with_resources("sno", "sno1")
+        stderr = self.assert_refused(
+            "sno", "sno1", "name=it's", message="Invalid attribute specification"
+        )
+        self.assertIn("attribute 'name' has an invalid value", stderr)
+        self.assertIn("a single quote is not allowed in a text value: it's", stderr)
+        self.doesnt_exist("attr", "sno", "sno1")
         expected = (
             "Invalid value for name: a single quote is not allowed "
             "in a text value: it's"
         )
-        stderr = self.assert_refused("sno", "sno1", "name=it's", message=expected)
-        self.assertIn("it's", stderr)
-        self.assertIn("single quote", stderr)
-        self.doesnt_exist("attr", "sno", "sno1")
         self.assert_refused("sno", "sno1", '{"name": "it\'s"}', message=expected)
         self.doesnt_exist("attr", "sno", "sno1")
 

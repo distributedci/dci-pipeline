@@ -18,6 +18,7 @@
 import json
 import logging
 import os
+import sys
 
 from dciqueue import assignment, attrs, lib, pool_spec
 
