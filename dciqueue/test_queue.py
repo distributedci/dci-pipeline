@@ -20,6 +20,7 @@ import multiprocessing
 import os
 import shlex
 import shutil
+import subprocess
 import tempfile
 import time
 import unittest
@@ -95,6 +96,84 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "8nodes"]), 0)
         for key in lib.DIRS:
             self.dir_exists(key, "8nodes")
+
+    def test_add_pool_refuses_a_name_with_a_requirement_separator(self):
+        before = sorted(os.listdir(self.queue_dir))
+        for name in ("sno+has_radio=true", "sno+"):
+            stderr = io.StringIO()
+            with redirect_stderr(stderr):
+                rc = main.main(["dci-queue", "add-pool", "-n", name])
+            self.assertEqual(rc, 1)
+            self.assertIn("'%s'" % name, stderr.getvalue())
+            self.assertIn("'+'", stderr.getvalue())
+            for key in lib.DIRS:
+                self.doesnt_exist(key, name)
+        # nothing was created anywhere in the store
+        self.assertEqual(sorted(os.listdir(self.queue_dir)), before)
+
+    @unittest.skipUnless(
+        os.path.exists("/bin/bash"),
+        "requires bash to run the scheduling tool",
+    )
+    def test_pool_specification_reaches_the_queue_byte_for_byte(self):
+        tools = os.path.join(
+            os.path.dirname(os.path.dirname(os.path.abspath(__file__))), "tools"
+        )
+        tool = os.path.join(tools, "dci-pipeline-schedule")
+        if not os.access(tool, os.X_OK):
+            self.skipTest("dci-pipeline-schedule is not available")
+        bindir = tempfile.mkdtemp(dir=self.queue_dir)
+        argv_file = os.path.join(bindir, "argv.json")
+        stub = os.path.join(bindir, "dci-queue")
+        with open(stub, "w") as fd:
+            fd.write(
+                "#!/usr/bin/env python3\n"
+                "import json, os, sys\n"
+                "json.dump(sys.argv[1:], open(os.environ['ARGV_OUT'], 'w'))\n"
+            )
+        os.chmod(stub, 0o755)
+        env = dict(os.environ)
+        env["PATH"] = bindir + ":" + env["PATH"]
+        env["ARGV_OUT"] = argv_file
+        env.pop("DCI_QUEUE_RESOURCE", None)
+        for spec in (
+            "sno+has_radio=true",
+            "sno+installed=true,ocp_series=4.18",
+            "sno+installed=false",
+            "sno+ptp=true",
+        ):
+            # primary pool: `-p <spec>` reaches the queue verbatim
+            subprocess.run(
+                [tool, "-p", spec, "dci-pipeline", "my-pipeline.yml"],
+                env=env,
+                cwd=bindir,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with open(argv_file) as fd:
+                argv = json.load(fd)
+            self.assertEqual(argv[1], spec)
+            # extra pool: `-p <queue> ... -p <spec>` becomes `-e <spec>`
+            subprocess.run(
+                [
+                    tool,
+                    "-p",
+                    "sno",
+                    "dci-pipeline",
+                    "-p",
+                    spec,
+                    "my-pipeline.yml",
+                ],
+                env=env,
+                cwd=bindir,
+                check=True,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+            )
+            with open(argv_file) as fd:
+                argv = json.load(fd)
+            self.assertEqual(argv[1:3], ["-e", spec])
 
     def test_remove_pool(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "8nodes"]), 0)
