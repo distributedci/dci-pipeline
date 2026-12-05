@@ -1485,6 +1485,44 @@ fi
             rc = main.main(["dci-queue"] + list(argv))
         return rc, stdout.getvalue(), stderr.getvalue()
 
+    def schedule(self, *arguments):
+        """Run dci-queue schedule and return its exit code.
+
+        The ``--`` separator is inserted before the command, since the
+        command may carry arguments such as ``-c`` that the top-level
+        parser would otherwise take for its own options.
+        """
+        argv = [str(argument) for argument in arguments]
+        for marker in ("bash", "echo"):
+            if marker in argv:
+                argv.insert(argv.index(marker), "--")
+                break
+        return main.main(["dci-queue", "schedule"] + argv)
+
+    def run_pool(self, pool):
+        """Run dci-queue run for a pool and return its exit code."""
+        return main.main(["dci-queue", "run", pool])
+
+    def queued_indices(self, pool):
+        """Return the numbered job files currently queued in a pool."""
+        path = os.path.join(self.queue_dir, "queue", pool)
+        return sorted(
+            name for name in os.listdir(path) if name not in (".seq", ".seq.lck")
+        )
+
+    def tree_snapshot(self):
+        """Return the whole store content, symlinks included as their target."""
+        snapshot = {}
+        for root, _, names in os.walk(self.queue_dir):
+            for name in names:
+                path = os.path.join(root, name)
+                if os.path.islink(path):
+                    snapshot[path] = os.readlink(path)
+                else:
+                    with open(path, "rb") as fd:
+                        snapshot[path] = fd.read()
+        return snapshot
+
     def set_attr_rc(self, pool, resource, *assignments):
         """Run a set-attr command and return its exit status."""
         rc, _, _ = self.run_queue("set-attr", pool, resource, *assignments)
@@ -2930,6 +2968,537 @@ fi
             # 'unknown' is the legitimate wording of a new name; a list of
             # names the queue would call 'known' is what must never appear.
             self.assertIsNone(re.search(r"(?<!un)known", source), module.__file__)
+
+    # --- selecting a resource by declared values ----------------------------
+    #
+    # A bare pool name keeps the pre-feature fast path (no store read); a
+    # requirement reads each candidate's store once and only books a
+    # resource carrying every requested value.
+
+    def test_selector_books_only_matching_resource(self):
+        self.add_pool_with_resources("sno", "server1", "server2")
+        self.declare("sno", "server1", "has_radio=false")
+        self.declare("sno", "server2", "has_radio=true")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "booked-server2")
+        self.doesnt_exist(".", ".", "booked-server1")
+
+    def test_selector_is_a_conjunction(self):
+        self.add_pool_with_resources("sno", "a", "b", "c")
+        self.declare("sno", "a", "has_radio=true", "ocp_series=4.18")
+        self.declare("sno", "b", "has_radio=true", "ocp_series=4.17")
+        self.declare("sno", "c", "has_radio=false", "ocp_series=4.18")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true,ocp_series=4.18",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "booked-a")
+        self.doesnt_exist(".", ".", "booked-b")
+        self.doesnt_exist(".", ".", "booked-c")
+
+    def test_bare_pool_booking_and_duplicates_unchanged(self):
+        self.add_pool_with_resources("8nodes", "cluster4")
+        argv = ("8nodes", "bash", "-c", "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE")
+        self.assertEqual(self.schedule(*argv), 0)
+        # a second identical schedule is still a duplicate
+        self.assertEqual(self.schedule(*argv), 0)
+        self.assertEqual(self.queued_indices("8nodes"), ["1"])
+        with open(os.path.join(self.queue_dir, "queue", "8nodes", "1")) as fd:
+            data = json.load(fd)
+        self.assertEqual(data["requirements"], {})
+        self.assertEqual(data["extra_pools"], [])
+        self.assertEqual(self.run_pool("8nodes"), 0)
+        self.file_exists(".", ".", "booked-cluster4")
+
+    def test_selector_without_a_match_keeps_the_job_queued(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "has_radio=false")
+        before = self.available_snapshot("sno")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = self.run_pool("sno")
+        self.assertEqual(rc, 0)
+        self.file_exists("queue", "sno", "1")
+        self.doesnt_exist(".", ".", "booked-server1")
+        self.doesnt_exist("log", "sno", "1")
+        self.assertEqual(self.available_snapshot("sno"), before)
+        self.assertNotIn("ERROR", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_selector_never_matches_a_resource_without_values(self):
+        self.add_pool_with_resources("sno", "server1")
+        # no value is declared on server1
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=false",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists("queue", "sno", "1")
+        self.doesnt_exist(".", ".", "booked-server1")
+
+    def test_unrequested_stale_value_does_not_exclude(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "has_radio=true", "ocp_version=4.16")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "booked-server1")
+
+    def test_selector_types_are_not_coerced(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "build_id='0012'")
+        self.assertEqual(
+            self.schedule(
+                "sno+build_id='0012'",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "booked-server1")
+        # the same number does not match the text value
+        self.assertEqual(
+            self.schedule(
+                "sno+build_id=0012",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-numeric-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists("queue", "sno", "2")
+        self.doesnt_exist(".", ".", "booked-numeric-server1")
+
+    def test_extra_pool_selector_books_and_precheck_filters(self):
+        self.add_pool_with_resources("primary", "primary1")
+        self.add_pool_with_resources("extra", "extra1")
+        self.declare("primary", "primary1", "cpu=4.18")
+        self.declare("extra", "extra1", "ptp=true")
+        self.assertEqual(
+            self.schedule(
+                "-e",
+                "extra+ptp=true",
+                "primary+cpu=4.18",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("primary"), 0)
+        self.file_exists(".", ".", "booked-primary1")
+        self.file_exists("available", "primary", "primary1")
+        self.file_exists("available", "extra", "extra1")
+
+        # an extra pool with no matching machine leaves the job queued and
+        # keeps the primary resource available
+        self.add_pool_with_resources("primary2", "primary2-res")
+        self.add_pool_with_resources("extra2", "extra2-res")
+        self.declare("primary2", "primary2-res", "cpu=4.18")
+        self.declare("extra2", "extra2-res", "ptp=false")
+        self.assertEqual(
+            self.schedule(
+                "-e",
+                "extra2+ptp=true",
+                "primary2+cpu=4.18",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("primary2"), 0)
+        self.file_exists("queue", "primary2", "1")
+        self.file_exists("available", "primary2", "primary2-res")
+        self.file_exists("available", "extra2", "extra2-res")
+        self.doesnt_exist(".", ".", "booked-primary2-res")
+
+    def test_unsupported_comparison_is_refused_before_queueing(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "state=ready")
+        before = self.tree_snapshot()
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = self.schedule("sno+state!=quarantined", "echo", "@RESOURCE")
+        self.assertEqual(rc, 1)
+        self.assertIn(
+            "Invalid pool specification 'sno+state!=quarantined': "
+            "attribute 'state!' has an invalid character",
+            stderr.getvalue(),
+        )
+        self.doesnt_exist("queue", "sno", "1")
+        self.assertEqual(self.tree_snapshot(), before)
+
+    def test_steering_leaves_other_resources_available(self):
+        self.add_pool_with_resources("sno", "server1", "server2")
+        self.declare("sno", "server1", "has_radio=true")
+        self.declare("sno", "server2", "has_radio=false")
+        before = self.available_snapshot("sno")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "booked-server1")
+        self.doesnt_exist(".", ".", "booked-server2")
+        # both resources are available again after the job finished
+        self.assertEqual(self.available_snapshot("sno"), before)
+
+    def test_selection_reads_each_candidate_once(self):
+        self.add_pool_with_resources("sno", "server1", "server2", "server3")
+        for resource in ("server1", "server2", "server3"):
+            self.declare("sno", resource, "has_radio=false")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        with patch(
+            "dciqueue.attrs.load_attrs", wraps=attrs.load_attrs
+        ) as mocked_load_attrs:
+            rc = self.run_pool("sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(mocked_load_attrs.call_count, 3)
+        self.file_exists("queue", "sno", "1")
+        self.doesnt_exist(".", ".", "booked-server1")
+
+    def test_duplicate_detection_includes_the_requirement(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "has_radio=true")
+        self.assertEqual(self.schedule("sno", "echo", "@RESOURCE"), 0)
+        self.assertEqual(self.schedule("sno", "echo", "@RESOURCE"), 0)
+        self.assertEqual(self.queued_indices("sno"), ["1"])
+        # the same command with a requirement is a different job
+        self.assertEqual(self.schedule("sno+has_radio=true", "echo", "@RESOURCE"), 0)
+        self.assertEqual(self.schedule("sno+has_radio=true", "echo", "@RESOURCE"), 0)
+        self.assertEqual(self.queued_indices("sno"), ["1", "2"])
+        # a different requirement is yet another job
+        self.assertEqual(self.schedule("sno+has_radio=false", "echo", "@RESOURCE"), 0)
+        self.assertEqual(self.queued_indices("sno"), ["1", "2", "3"])
+
+    def test_legacy_queue_entry_without_requirements_is_still_a_duplicate(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "has_radio=true")
+        # A queue entry written before requirements were recorded: no
+        # "requirements" key. It is job 0, below the next sequence number,
+        # so a non-duplicate would be written as job 1.
+        legacy = {
+            "cmd": ["echo", "@RESOURCE"],
+            "wd": os.getcwd(),
+            "remove": False,
+            "remove_reason": None,
+            "priority": 0,
+            "extra_pools": [],
+        }
+        with open(os.path.join(self.queue_dir, "queue", "sno", "0"), "w") as fd:
+            json.dump(legacy, fd)
+        self.assertEqual(self.schedule("sno+has_radio=true", "echo", "@RESOURCE"), 0)
+        self.assertEqual(self.queued_indices("sno"), ["0"])
+
+    def test_pool_spec_requirement_identity(self):
+        identity = pool_spec.requirement_identity
+        # order does not matter
+        self.assertEqual(
+            identity({"ptp": True, "has_radio": True}),
+            identity({"has_radio": True, "ptp": True}),
+        )
+        # every boolean spelling of the same value shares one identity
+        self.assertEqual(
+            identity(pool_spec.parse("sno+has_radio=TRUE").requirements),
+            identity(pool_spec.parse("sno+has_radio=true").requirements),
+        )
+        # two numeric spellings of the same number share one identity
+        self.assertEqual(identity({"cpu": 4}), identity({"cpu": 4.0}))
+        # a text identifier and a number never share an identity
+        self.assertNotEqual(
+            identity(pool_spec.parse("sno+build_id='0012'").requirements),
+            identity(pool_spec.parse("sno+build_id=0012").requirements),
+        )
+        # a boolean never collapses onto the number 1
+        self.assertNotEqual(identity({"has_radio": True}), identity({"has_radio": 1}))
+
+    def test_duplicate_detection_compares_parsed_requirements(self):
+        self.add_pool_with_resources("sno", "server1")
+        # reordered requirements describe the same job
+        self.assertEqual(
+            self.schedule("sno+ptp=true,has_radio=true", "echo", "ONE", "@RESOURCE"),
+            0,
+        )
+        self.assertEqual(
+            self.schedule("sno+has_radio=true,ptp=true", "echo", "ONE", "@RESOURCE"),
+            0,
+        )
+        self.assertEqual(self.queued_indices("sno"), ["1"])
+        # a boolean spelling does not create a duplicate
+        self.assertEqual(
+            self.schedule("sno+has_radio=true", "echo", "TWO", "@RESOURCE"), 0
+        )
+        self.assertEqual(
+            self.schedule("sno+has_radio=TRUE", "echo", "TWO", "@RESOURCE"), 0
+        )
+        self.assertEqual(self.queued_indices("sno"), ["1", "2"])
+        # two numeric spellings of 4 are one job
+        self.assertEqual(self.schedule("sno+cpu=4", "echo", "THREE", "@RESOURCE"), 0)
+        self.assertEqual(self.schedule("sno+cpu=4.0", "echo", "THREE", "@RESOURCE"), 0)
+        self.assertEqual(self.queued_indices("sno"), ["1", "2", "3"])
+        # a quoted identifier and a number stay two distinct jobs
+        self.assertEqual(
+            self.schedule("sno+build_id='0012'", "echo", "FOUR", "@RESOURCE"), 0
+        )
+        self.assertEqual(
+            self.schedule("sno+build_id=0012", "echo", "FOUR", "@RESOURCE"), 0
+        )
+        self.assertEqual(self.queued_indices("sno"), ["1", "2", "3", "4", "5"])
+
+    def test_waiting_job_is_booked_once_a_matching_resource_appears(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        self.declare("sno", "server05-sno", "has_radio=false")
+        self.declare("sno", "server06-sno", "has_radio=false")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists("queue", "sno", "1")
+        self.doesnt_exist(".", ".", "booked-server05-sno")
+        self.doesnt_exist(".", ".", "booked-server06-sno")
+        # the resource now satisfies the requirement
+        self.declare("sno", "server05-sno", "has_radio=true")
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "booked-server05-sno")
+        self.doesnt_exist(".", ".", "booked-server06-sno")
+        self.assertEqual(self.queued_indices("sno"), [])
+
+    def test_waiting_job_reports_nothing_and_books_nothing(self):
+        self.add_pool_with_resources("sno", "server05-sno")
+        self.declare("sno", "server05-sno", "has_radio=false")
+        before = self.available_snapshot("sno")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/booked-@RESOURCE",
+            ),
+            0,
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = self.run_pool("sno")
+        self.assertEqual(rc, 0)
+        self.file_exists("queue", "sno", "1")
+        self.assertEqual(self.available_snapshot("sno"), before)
+        self.doesnt_exist("log", "sno", "1")
+        self.assertNotIn("ERROR", stderr.getvalue())
+        self.assertNotIn("WARNING", stderr.getvalue())
+        self.assertNotIn("Traceback", stderr.getvalue())
+
+    def test_waiting_job_does_not_block_a_later_runnable_job(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "has_radio=false")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/waiting-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(
+            self.schedule(
+                "sno",
+                "bash",
+                "-c",
+                "touch ${DCI_QUEUE_DIR}/ran-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("sno"), 0)
+        self.file_exists(".", ".", "ran-server1")
+        self.doesnt_exist(".", ".", "waiting-server1")
+        # the waiting job is still queued, the runnable one is gone
+        self.file_exists("queue", "sno", "1")
+        self.doesnt_exist("queue", "sno", "2")
+
+    def test_unreadable_pool_spec_skips_the_job(self):
+        self.add_pool_with_resources("sno", "server1")
+        self.declare("sno", "server1", "has_radio=true")
+        self.assertEqual(
+            self.schedule("sno+has_radio=true", "echo", "FIRST", "@RESOURCE"), 0
+        )
+        # overwrite the first job with requirements that cannot be used
+        path = os.path.join(self.queue_dir, "queue", "sno", "1")
+        with open(path) as fd:
+            data = json.load(fd)
+        data["requirements"] = "sno+bad="
+        with open(path, "w") as fd:
+            json.dump(data, fd)
+        self.assertEqual(
+            self.schedule("sno+has_radio=true", "echo", "SECOND", "@RESOURCE"), 0
+        )
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            with self.assertLogs("dciqueue.run_cmd", level="WARNING") as captured:
+                rc = self.run_pool("sno")
+        self.assertEqual(rc, 0)
+        self.file_exists("queue", "sno", "1")
+        self.doesnt_exist("queue", "sno", "2")
+        self.assertNotIn("Traceback", stderr.getvalue())
+        warning = "\n".join(captured.output)
+        self.assertIn("unreadable requirements", warning)
+        # the offending value is never echoed back
+        self.assertNotIn("bad=", warning)
+
+    def test_environment_carries_the_bare_pool_name(self):
+        self.add_pool_with_resources("sno", "server05-sno")
+        self.declare("sno", "server05-sno", "has_radio=true")
+        self.assertEqual(
+            self.schedule(
+                "sno+has_radio=true",
+                "bash",
+                "-c",
+                "env > ${DCI_QUEUE_DIR}/env-@RESOURCE",
+            ),
+            0,
+        )
+        # Numbered and parent variables inherited from a caller are never
+        # attributable to this job and must be purged before the exports.
+        stale = {
+            "DCI_QUEUE3": "old-pool",
+            "DCI_QUEUE_RES3": "old-res",
+            "DCI_QUEUE_PARENT7": "old-parent",
+        }
+        with patch.dict(os.environ, stale):
+            self.assertEqual(self.run_pool("sno"), 0)
+        with open(os.path.join(self.queue_dir, "env-server05-sno")) as fd:
+            job_env = dict(line.partition("=")[::2] for line in fd.read().splitlines())
+        self.assertEqual(job_env["DCI_QUEUE"], "sno")
+        self.assertEqual(job_env["DCI_QUEUE_RES"], "server05-sno")
+        self.assertEqual(job_env["DCI_QUEUE_JOBID"], "sno.1")
+        self.assertEqual(job_env["DCI_QUEUE_ID"], "1")
+        for name in stale:
+            self.assertNotIn(name, job_env)
+        exempt = {"DCI_QUEUE_DIR", "DCI_QUEUE_LOG_LEVEL", "DCI_QUEUE_CONSOLE_OUTPUT"}
+        for name, value in job_env.items():
+            if name.startswith("DCI_QUEUE") and name not in exempt:
+                self.assertNotIn("+", value, name)
+
+    def test_extra_pools_export_bare_names(self):
+        self.add_pool_with_resources("8nodes", "cluster4")
+        self.declare("8nodes", "cluster4", "ptp=true")
+        self.add_pool_with_resources("sno", "server05-sno")
+        self.declare("sno", "server05-sno", "has_radio=true")
+        self.assertEqual(
+            self.schedule(
+                "-e",
+                "sno+has_radio=true",
+                "8nodes+ptp=true",
+                "bash",
+                "-c",
+                "env > ${DCI_QUEUE_DIR}/env-@RESOURCE",
+            ),
+            0,
+        )
+        self.assertEqual(self.run_pool("8nodes"), 0)
+        with open(os.path.join(self.queue_dir, "env-cluster4")) as fd:
+            job_env = dict(line.partition("=")[::2] for line in fd.read().splitlines())
+        self.assertEqual(job_env["DCI_QUEUE"], "8nodes")
+        self.assertEqual(job_env["DCI_QUEUE1"], "8nodes")
+        self.assertEqual(job_env["DCI_QUEUE_RES1"], "cluster4")
+        self.assertEqual(job_env["DCI_QUEUE2"], "sno")
+        self.assertEqual(job_env["DCI_QUEUE_RES2"], "server05-sno")
+        self.assertNotIn("DCI_QUEUE3", job_env)
+        exempt = {"DCI_QUEUE_DIR", "DCI_QUEUE_LOG_LEVEL", "DCI_QUEUE_CONSOLE_OUTPUT"}
+        for name, value in job_env.items():
+            if name.startswith("DCI_QUEUE") and name not in exempt:
+                self.assertNotIn("+", value, name)
+
+    def test_run_refuses_a_pool_specification(self):
+        self.add_pool_with_resources("sno", "server1")
+        before = self.available_snapshot("sno")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            rc = main.main(["dci-queue", "run", "sno+has_radio=true"])
+        self.assertEqual(rc, 1)
+        self.assertIn("'sno+has_radio=true'", stderr.getvalue())
+        self.assertIn("bare pool name", stderr.getvalue())
+        self.assertEqual(self.available_snapshot("sno"), before)
+        self.assertEqual(self.queued_indices("sno"), [])
+
+    def test_a_binary_that_ignores_specifications_fails_and_books_nothing(self):
+        """Mirror the first check of a pre-selector binary.
+
+        Such a binary only ever saw the raw pool argument, so its first
+        statement built a directory name carrying the requirement and failed
+        loudly without booking anything.
+        """
+        self.add_pool_with_resources("sno", "server1")
+        before = self.available_snapshot("sno")
+        stderr = io.StringIO()
+        with redirect_stderr(stderr):
+            allowed = lib.check_pool(self.queue_dir, "sno+has_radio=true")
+        self.assertIs(allowed, False)
+        message = stderr.getvalue()
+        self.assertIn(
+            os.path.join(self.queue_dir, "pool", "sno+has_radio=true"), message
+        )
+        self.assertIn("Use add-pool to create it", message)
+        self.assertEqual(self.available_snapshot("sno"), before)
+        self.doesnt_exist("queue", "sno+has_radio=true")
 
 
 if __name__ == "__main__":

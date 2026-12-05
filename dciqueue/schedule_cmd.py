@@ -32,6 +32,40 @@ COMMAND = "schedule"
 DEFAULT_REMOVE_REASON = "Removed by scheduled job"
 
 
+def same_requirements(data, specs):
+    """Tell whether a queued job states the same requirements as a new one.
+
+    An entry written before requirements were recorded carries no
+    ``requirements`` key: it is matched on the pool alone, so such an old
+    job is still treated as a duplicate rather than silently scheduled
+    twice.
+
+    The comparison is canonical rather than a raw mapping comparison because
+    ``dict.__eq__`` uses ``==`` on values and ``True == 1`` in Python:
+    ``requirement_identity()`` tags every value with its comparison bucket,
+    so a boolean is never mistaken for the number of the same truth value.
+    The declared pool set must match, and the primary requirements and each
+    extra-pool requirements are compared by identity, keeping the order of
+    the extra pools significant.
+    """
+    if "requirements" not in data:
+        return True
+    stored = data["requirements"]
+    if not isinstance(stored, dict):
+        log.warning("Ignoring a queued job with unreadable requirements")
+        return False
+    if set(stored) != {spec.pool for spec in specs if spec.requirements}:
+        return False
+    primary = specs[0]
+    if pool_spec.requirement_identity(
+        stored.get(primary.pool, {})
+    ) != pool_spec.requirement_identity(primary.requirements):
+        return False
+    return tuple(
+        pool_spec.requirement_identity(stored.get(spec.pool, {})) for spec in specs[1:]
+    ) == tuple(pool_spec.requirement_identity(spec.requirements) for spec in specs[1:])
+
+
 def register_command(subparsers):
     parser = subparsers.add_parser(COMMAND, help="Schedule a command on a pool")
     parser.add_argument(
@@ -136,10 +170,15 @@ def execute_command(args):
                     and data["wd"] == os.getcwd()
                     and data.get("remove", False) == remove
                     and data.get("remove_reason") == remove_reason
+                    and same_requirements(data, specs)
                 ):
                     found = True
                     break
             except FileNotFoundError:
+                continue
+            except ValueError:
+                # A corrupt hand-edited entry must never abort the scan.
+                log.warning("Ignoring unreadable queue file %s", cmdfile)
                 continue
 
     if found:

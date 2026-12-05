@@ -1460,26 +1460,61 @@ Two decisions are worth knowing:
   to a pool whose resources received a bulk change carries nothing, stays
   idle, and is not reported by a later bulk call until it is written itself.
 
-### Pool specifications and requirements
+#### Selecting a resource by declared values
 
-A job can state the attribute values it needs by writing them after the pool
-name, separated by a `+`, with a `,` between the values. Extra pools given
-with `-e` accept the same form:
+A pool argument can carry requirements to choose which resource of the pool
+to book. The grammar is a pool name followed by `+` and one or more
+`name=value` assignments separated by commas:
 
-```ShellSession
-$ dci-queue schedule 'sno+ptp=true' dci-pipeline my-pipeline.yml
-$ dci-queue schedule -e 'aux+fec=false' 'sno+ptp=true,installed=true' \
-    dci-pipeline my-pipeline.yml
+```text
+<pool>+<name>=<value>[,<name>=<value>...]
 ```
 
-Only a resource carrying every stated value is booked, so a job whose
-requirement matches nothing stays in the queue until a matching resource
-becomes available. The requirements are recorded with the job, and the bare
-pool name is what names the pool on disk and in every other command.
+```ShellSession
+$ dci-queue schedule 'sno+has_radio=true' dci-pipeline my-pipeline.yml
+$ dci-queue schedule 'sno+installed=true,ocp_series=4.18' my-command @RESOURCE
+$ dci-queue schedule -e 'spoke+ptp=true' 'hub+installed=true' my-command @RESOURCE
+```
 
-A malformed specification is refused when the command line is parsed, before
-anything is written in the queue, with a message naming the offending part and
-quoting the whole specification:
+All the assignments must match at the same time (a conjunction): a resource
+is booked only when every requested value equals the value declared on it.
+The comparison is literal, with no coercion between types:
+
+| Requested value | Declared value | Matches |
+| --- | --- | --- |
+| number `4` | number `4.0` | yes |
+| number `4.0` | number `4` | yes |
+| text `"4.18.6"` | text `"4.18.6"` | yes, exact and case-sensitive |
+| text `"abc"` | text `"ABC"` | no |
+| boolean `true` | boolean `true` | yes |
+| number `1` | boolean `true` | no |
+| boolean `true` | number `1` | no |
+| number `12` | text `"12"` | no |
+| any value | name not declared | no |
+
+In particular `4` matches `4.0`, while `'0012'` (text) does not match `0012`
+(number): quote a numeric looking identifier so that it stays text, exactly
+as for `set-attr`:
+
+```ShellSession
+$ dci-queue schedule "sno+build_id='0012'" my-command @RESOURCE
+```
+
+Only the requested names are inspected, so a value that is not part of the
+requirements, even an out-of-date one, never excludes a resource. A resource
+with nothing declared matches no requirement at all, because a requested
+name that is absent never matches. When no available resource satisfies the
+requirements, the job simply stays queued: `run` returns 0 without booking
+anything and without printing an error, and there is no fallback to an
+arbitrary resource. The same filtering applies to every extra pool given
+with `-e`, including the pre-check that decides whether a job can start, so a
+job is never launched with a partial booking.
+
+Only the single equality form is accepted. There is no `!=` and no other
+comparison operator, so `state!=quarantined` is a parse error rather than an
+inequality. The attribute keys may contain letters, digits, `_`, `.` and `-`.
+An invalid specification is refused before the job is queued, with the
+offending part named and the whole specification quoted:
 
 ```ShellSession
 $ dci-queue schedule 'sno+has_radio' ...
@@ -1500,6 +1535,19 @@ names, so a misspelt requirement is not reported: it matches nothing and the
 job waits silently. Use `dci-queue list <pool>` and `dci-queue show-attr` to
 see what the resources of a pool actually carry.
 
+A bare pool name without `+` is unchanged: no attribute store is read, the
+first available resource is booked, and jobs scheduled before this feature
+keep their recorded pool name. Requirement-aware duplicate detection means
+that the same command scheduled with two different requirements creates two
+distinct jobs.
+
+The `run` command takes a bare pool name only: the requirement is data on the
+scheduled job, not a `run` argument, and `run` refuses a specification
+instead of looking for a pool whose name carries one. The exported
+`DCI_QUEUE` and `DCI_QUEUE<n>` variables always carry the bare pool name and
+`DCI_QUEUE_RES` / `DCI_QUEUE_RES<n>` the booked resource, so a job's own
+automation always addresses a real pool.
+
 ### Interactions with dci-pipeline-check and dci-pipeline-schedule
 
 When `dci-pipeline-check` and `dci-pipeline-schedule` are used in
@@ -1509,6 +1557,10 @@ to run through `dci-queue`. They also perform the substitution of the
 `configuration` and the `ansible_extravars` settings of the jobs allowing
 to have flexible job definitions regarding inventories and configurations
 without having to change the command lines.
+
+A `-p <spec>` pool specification is forwarded unchanged as `-e <spec>` when
+it names an extra pool, so the pipeline layer never parses or rewrites the
+requirement part.
 
 ## How to rebuild a pipeline
 
