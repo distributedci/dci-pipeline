@@ -17,6 +17,7 @@
 
 import logging
 import os
+import sys
 
 from dciqueue import install_cmd, lib
 
@@ -38,6 +39,22 @@ def register_command(subparsers):
 
 
 def execute_command(args):
+    """Create a pool, keeping the specification separator out of its name.
+
+    A name that holds '+' could be confused with a pool specification
+    carrying a capability requirement, so it is refused before anything is
+    written on disk: the first '+' of a specification is then always the
+    boundary between the name and the requirement.
+    """
+    if "+" in args.pool:
+        msg = (
+            "Pool name '%s' is invalid: '+' separates a pool name from "
+            "its requirements and cannot be part of a name" % args.pool
+        )
+        log.error(msg)
+        print(msg, file=sys.stderr)
+        return 1
+
     for key in lib.DIRS:
         d = os.path.join(args.top_dir, key, args.pool)
         log.debug("Creating %s %s" % (key, d))
