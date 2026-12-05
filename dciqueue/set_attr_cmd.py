@@ -15,6 +15,7 @@
 
 """ """
 
+import json
 import logging
 import os
 import sys
@@ -67,6 +68,11 @@ def register_command(subparsers):
         "--no-restore",
         action="store_true",
         help="Do not print the command restoring the previous values",
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        help="Print the write report as JSON",
     )
     return COMMAND
 
@@ -151,11 +157,12 @@ def parse_assignments(arguments):
 def apply_attrs(top_dir, pool, resource, values, unset, clear):
     """Write the attributes of one resource and report what changed.
 
-    The previous snapshot is returned so that the caller can print the
-    command restoring it. Nothing is written when the values would not
-    change, which keeps a store-less resource store-less. Comparing the
-    mappings treats True and 1 as equal, which is intended for this value
-    dialect where both read back as a number.
+    The previous and resulting snapshots are returned so that the caller can
+    build the write report from the same single load that produced the write,
+    and print the command restoring the previous one. Nothing is written when
+    the values would not change, which keeps a store-less resource store-less.
+    Comparing the mappings treats True and 1 as equal, which is intended for
+    this value dialect where both read back as a number.
     """
     previous = attrs.load_attrs(top_dir, pool, resource)
     if clear:
@@ -166,11 +173,11 @@ def apply_attrs(top_dir, pool, resource, values, unset, clear):
             updated.pop(key, None)
     updated.update(values)
     if updated == previous:
-        return False, previous
+        return False, previous, updated
     # a destructive write replaces the store while a plain assignment still
     # merges, so concurrent non destructive writers do not lose each other
     attrs.save_attrs(top_dir, pool, resource, updated, replace=bool(clear or unset))
-    return True, previous
+    return True, previous, updated
 
 
 def looks_like_assignment(argument):
@@ -254,11 +261,11 @@ def execute_command(args):
         resources = pool_resources(args.top_dir, args.pool)
     else:
         resources = [resource]
-    changed = []
+    entries = []
     failure = None
     for name in resources:
         try:
-            updated, previous = apply_attrs(
+            changed, previous, updated = apply_attrs(
                 args.top_dir,
                 args.pool,
                 name,
@@ -273,30 +280,93 @@ def execute_command(args):
                 excp,
             )
             break
-        if updated:
-            changed.append((name, previous))
+        if clear and not assignments:
+            warning = (
+                "Warning: every declared value of %s/%s is removed: the "
+                "resource is undeclared and matches no selector until a "
+                "value is declared again" % (args.pool, name)
+            )
+            log.warning(warning)
+            print(warning, file=sys.stderr)
+        entries.append(
+            {
+                "name": name,
+                "changed": changed,
+                "cleared": sorted(key for key in previous if key not in updated),
+                "attributes": updated,
+                "restore": (
+                    attrs.restore_command(args.pool, name, previous)
+                    if changed and not args.no_restore
+                    else None
+                ),
+            }
+        )
     # report what has already been written before reporting a failure: the
     # restore lines of a partially applied bulk change are the only way back
-    if args.all_resources:
-        print(updated_resources_message(changed))
-    if not args.no_restore:
-        for name, previous in changed:
-            print(attrs.restore_command(args.pool, name, previous))
+    if args.json:
+        if entries:
+            print(
+                json.dumps(
+                    json_report(args.pool, entries, args.all_resources),
+                    sort_keys=True,
+                )
+            )
+    else:
+        if args.all_resources:
+            print(updated_resources_message(entries))
+        for entry in entries:
+            if entry["restore"] is not None:
+                print(entry["restore"])
+        # a destructive write also reports what it removed and what remains,
+        # on stderr so that the restore lines stay the only standard output
+        if args.unset or clear:
+            for entry in entries:
+                print_removed_report(entry, args.all_resources)
     if failure is not None:
         return error(failure)
     return 0
 
 
-def updated_resources_message(changed):
+def json_report(pool, entries, all_resources):
+    """Return the machine-readable write report of a set-attr command."""
+
+    def render(entry):
+        return {
+            "pool": pool,
+            "resource": entry["name"],
+            "cleared": entry["cleared"],
+            "attributes": entry["attributes"],
+            "restore": entry["restore"],
+        }
+
+    if all_resources:
+        return [render(entry) for entry in entries if entry["changed"]]
+    return render(entries[0])
+
+
+def print_removed_report(entry, all_resources):
+    """Print what a destructive write removed and the resulting values."""
+    prefix = "%s: " % entry["name"] if all_resources else ""
+    if entry["cleared"]:
+        line = "%d removed: %s" % (
+            len(entry["cleared"]),
+            " ".join(entry["cleared"]),
+        )
+    else:
+        line = "0 removed"
+    print(prefix + line, file=sys.stderr)
+    for line in attrs.format_attributes(entry["attributes"]):
+        print(prefix + line, file=sys.stderr)
+
+
+def updated_resources_message(entries):
     """Return the summary line reporting how many resources were written."""
+    changed = [entry["name"] for entry in entries if entry["changed"]]
     if not changed:
         return "0 resources updated"
     if len(changed) == 1:
-        return "1 resource updated: %s" % changed[0][0]
-    return "%d resources updated: %s" % (
-        len(changed),
-        " ".join(name for name, _ in changed),
-    )
+        return "1 resource updated: %s" % changed[0]
+    return "%d resources updated: %s" % (len(changed), " ".join(changed))
 
 
 # set_attr_cmd.py ends here

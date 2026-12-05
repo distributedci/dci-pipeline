@@ -40,9 +40,8 @@ def execute_command(args):
     if not declared:
         print("No declared values on the %s/%s resource." % (args.pool, args.resource))
         return 0
-    width = max(len(key) for key in declared)
-    for key in sorted(declared):
-        print("%s = %s" % (key.ljust(width), attrs.format_value(declared[key])))
+    for line in attrs.format_attributes(declared):
+        print(line)
     return 0
 
 
