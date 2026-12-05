@@ -1466,7 +1466,7 @@ A pool argument can carry requirements to choose which resource of the pool
 to book. The grammar is a pool name followed by `+` and one or more
 `name=value` assignments separated by commas:
 
-```
+```text
 <pool>+<name>=<value>[,<name>=<value>...]
 ```
 
@@ -1540,6 +1540,13 @@ first available resource is booked, and jobs scheduled before this feature
 keep their recorded pool name. Requirement-aware duplicate detection means
 that the same command scheduled with two different requirements creates two
 distinct jobs.
+
+The `run` command takes a bare pool name only: the requirement is data on the
+scheduled job, not a `run` argument, and `run` refuses a specification
+instead of looking for a pool whose name carries one. The exported
+`DCI_QUEUE` and `DCI_QUEUE<n>` variables always carry the bare pool name and
+`DCI_QUEUE_RES` / `DCI_QUEUE_RES<n>` the booked resource, so a job's own
+automation always addresses a real pool.
 
 ### Interactions with dci-pipeline-check and dci-pipeline-schedule
 
