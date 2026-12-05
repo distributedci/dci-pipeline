@@ -1288,6 +1288,15 @@ kept. The values are stored as JSON in
 `<top_dir>/attr/<pool>/<resource>`, `<top_dir>` being the value of
 `--top-dir` (or of `DCI_QUEUE_DIR`).
 
+The declared values outlive the resource itself: removing a resource (soft,
+forced, from a scheduled job, or as a consequence of removing its parent)
+leaves its store untouched, and the values are still there when the resource
+is added back. Nothing on a removal or cleanup path writes or deletes a
+store, so a resource removed by mistake keeps its declared values. Only an
+explicit `set-attr` write (`--unset` or `--clear`) changes or erases a
+value. Removing a pool is the only operation that deletes stores, and it
+deletes the stores of that pool only.
+
 #### The JSON object form
 
 An assignment can also be written as one strict JSON object. The object keeps
