@@ -1615,9 +1615,14 @@ fi
 
     def test_set_attr_refuses_clear_with_unset(self):
         self.add_pool_with_resources("sno", "sno1")
-        rc, output = self.set_attr("sno", "sno1", "--clear", "--unset", "ptp")
-        self.assertEqual(rc, 1)
-        self.assertEqual(output, "")
+        self.assert_refused(
+            "sno",
+            "sno1",
+            "--clear",
+            "--unset",
+            "ptp",
+            message="--clear cannot be used with --unset",
+        )
         self.doesnt_exist("attr", "sno", "sno1")
 
     def test_set_attr_restore_line_round_trip(self):
@@ -1642,11 +1647,15 @@ fi
 
     def test_set_attr_refuses_text_with_a_single_quote(self):
         self.add_pool_with_resources("sno", "sno1")
-        rc, _ = self.set_attr("sno", "sno1", "name=it's")
-        self.assertEqual(rc, 1)
+        expected = (
+            "Invalid value for name: a single quote is not allowed "
+            "in a text value: it's"
+        )
+        stderr = self.assert_refused("sno", "sno1", "name=it's", message=expected)
+        self.assertIn("it's", stderr)
+        self.assertIn("single quote", stderr)
         self.doesnt_exist("attr", "sno", "sno1")
-        rc, _ = self.set_attr("sno", "sno1", '{"name": "it\'s"}')
-        self.assertEqual(rc, 1)
+        self.assert_refused("sno", "sno1", '{"name": "it\'s"}', message=expected)
         self.doesnt_exist("attr", "sno", "sno1")
 
     def test_set_attr_no_restore_silences_the_report(self):
@@ -1655,6 +1664,229 @@ fi
         self.assertEqual(rc, 0)
         self.assertEqual(output, "")
         self.assertEqual(self.stored_attrs("sno", "sno1"), {"has_radio": True})
+
+    def test_set_attr_no_restore_still_writes_on_clear(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true", "ptp=true")
+        rc, output, _ = self.set_attr_result(
+            "sno", "sno1", "--no-restore", "--clear", "installed=false"
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(output, "")
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {"installed": False})
+
+    def test_set_attr_unset_keeps_other_values(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true", "installed=false", "ptp=true")
+        rc, _, _ = self.set_attr_result("sno", "sno1", "--unset", "ptp")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.stored_attrs("sno", "sno1"),
+            {"has_radio": True, "installed": False},
+        )
+
+    def test_set_attr_unset_with_assignment_is_one_write(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true", "installed=false", "ptp=true")
+        replaced = []
+        real_replace = os.replace
+
+        def spy_replace(source, target):
+            with open(source, "rb") as fd:
+                replaced.append(fd.read())
+            return real_replace(source, target)
+
+        with patch.object(attrs, "load_attrs", wraps=attrs.load_attrs) as load_mock:
+            with patch.object(attrs, "save_attrs", wraps=attrs.save_attrs) as save_mock:
+                with patch.object(attrs.os, "replace", side_effect=spy_replace):
+                    rc, _, _ = self.set_attr_result(
+                        "sno", "sno1", "--unset", "ptp", "installed=false"
+                    )
+        self.assertEqual(rc, 0)
+        self.assertEqual(load_mock.call_count, 1)
+        self.assertEqual(save_mock.call_count, 1)
+        self.assertIs(save_mock.call_args.kwargs["replace"], True)
+        written = save_mock.call_args.args[3]
+        self.assertEqual(written, {"has_radio": True, "installed": False})
+        # the file handed to os.replace already holds the final mapping, so
+        # the store never holds an intermediate state
+        self.assertEqual(len(replaced), 1)
+        with open(attrs.attr_path(self.queue_dir, "sno", "sno1"), "rb") as fd:
+            final = fd.read()
+        self.assertEqual(replaced[0], final)
+        self.assertEqual(json.loads(final.decode()), written)
+
+    def test_set_attr_clear_reports_removed_names_and_result(self):
+        self.add_pool_with_resources("sno", "server05-sno")
+        previous = {
+            "installed": False,
+            "ocp_version": "4.18.6",
+            "ocp_series": 4.18,
+            "build_id": "legacy-42",
+            "version": "4.18.6",
+        }
+        self.declare("sno", "server05-sno", json.dumps(previous))
+        rc, output, stderr = self.set_attr_result(
+            "sno", "server05-sno", "--clear", "installed=false"
+        )
+        self.assertEqual(rc, 0)
+        self.assertIn("4 removed:", stderr)
+        for name in ("build_id", "ocp_series", "ocp_version", "version"):
+            self.assertIn(name, stderr)
+        self.assertIn("installed = false", stderr)
+        self.assertTrue(
+            output.startswith("dci-queue set-attr sno server05-sno --clear '"),
+            output,
+        )
+        rc = main.main(shlex.split(output.strip()))
+        self.assertEqual(rc, 0)
+        restored = self.stored_attrs("sno", "server05-sno")
+        self.assertEqual(restored, previous)
+        self.assertIsInstance(restored["build_id"], str)
+        self.assertEqual(restored["build_id"], "legacy-42")
+        self.assertIsInstance(restored["ocp_series"], float)
+        self.assertEqual(restored["ocp_series"], 4.18)
+
+    def test_set_attr_clear_keeps_only_the_assignment(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true", "ptp=true")
+        rc = main.main(
+            ["dci-queue", "set-attr", "sno", "sno1", "--clear", "installed=false"]
+        )
+        self.assertEqual(rc, 0)
+        stored = self.stored_attrs("sno", "sno1")
+        self.assertEqual(stored, {"installed": False})
+        self.assertIs(stored["installed"], False)
+
+    def test_set_attr_bare_clear_warns_and_undeclares(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true", "ptp=true")
+        rc, output, stderr = self.set_attr_result("sno", "sno1", "--clear")
+        self.assertEqual(rc, 0)
+        self.assertIn("matches no selector", stderr)
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {})
+        self.assertEqual(
+            output,
+            "dci-queue set-attr sno sno1 --clear "
+            '\'{"has_radio": true, "ptp": true}\'\n',
+        )
+
+    def test_set_attr_unset_absent_key_reports_zero_removed(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true")
+        before = self.attr_snapshot("sno")
+        rc, output, stderr = self.set_attr_result("sno", "sno1", "--unset", "fec")
+        self.assertEqual(rc, 0)
+        self.assertIn("0 removed", stderr)
+        self.assertEqual(output, "")
+        self.assertEqual(self.attr_snapshot("sno"), before)
+        self.assertFalse(
+            any(name.endswith(".tmp") for name in before),
+            before.keys(),
+        )
+
+    def test_set_attr_json_report(self):
+        self.add_pool_with_resources("sno", "server05-sno")
+        previous = {
+            "installed": False,
+            "ocp_version": "4.18.6",
+            "ocp_series": 4.18,
+            "build_id": "legacy-42",
+            "version": "4.18.6",
+        }
+        self.declare("sno", "server05-sno", json.dumps(previous))
+        rc, output, _ = self.set_attr_result(
+            "sno", "server05-sno", "--json", "--clear", "installed=false"
+        )
+        self.assertEqual(rc, 0)
+        report = json.loads(output)
+        self.assertEqual(
+            set(report), {"pool", "resource", "cleared", "attributes", "restore"}
+        )
+        self.assertEqual(report["pool"], "sno")
+        self.assertEqual(report["resource"], "server05-sno")
+        self.assertEqual(
+            report["cleared"],
+            ["build_id", "ocp_series", "ocp_version", "version"],
+        )
+        self.assertEqual(report["attributes"], {"installed": False})
+        self.assertIsInstance(report["restore"], str)
+        self.assertIn("'{\"", report["restore"])
+        embedded = shlex.split(report["restore"])[-1]
+        self.assertEqual(json.loads(embedded), previous)
+        # nothing but the JSON document is written to standard output
+        self.assertEqual(output.count("\n"), 1)
+
+    def test_set_attr_json_report_with_no_restore(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true", "ptp=true")
+        rc, output, _ = self.set_attr_result(
+            "sno", "sno1", "--json", "--no-restore", "--clear", "installed=false"
+        )
+        self.assertEqual(rc, 0)
+        report = json.loads(output)
+        self.assertIsNone(report["restore"])
+        self.assertEqual(report["cleared"], ["has_radio", "ptp"])
+        self.assertEqual(report["attributes"], {"installed": False})
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {"installed": False})
+
+    def test_set_attr_json_report_of_a_no_op(self):
+        self.add_pool_with_resources("sno", "sno1")
+        self.declare("sno", "sno1", "has_radio=true")
+        before = self.attr_snapshot("sno")
+        rc, output, _ = self.set_attr_result("sno", "sno1", "--json", "--unset", "fec")
+        self.assertEqual(rc, 0)
+        report = json.loads(output)
+        self.assertEqual(report["cleared"], [])
+        self.assertIsNone(report["restore"])
+        self.assertEqual(report["attributes"], {"has_radio": True})
+        self.assertEqual(self.attr_snapshot("sno"), before)
+
+    def test_set_attr_json_report_with_all(self):
+        self.add_pool_with_resources("sno", "sno1", "sno2")
+        self.declare("sno", "sno1", "has_radio=true")
+        self.declare("sno", "sno2", "has_radio=true")
+        rc, output, _ = self.set_attr_result(
+            "sno", "--all", "--json", "--unset", "has_radio"
+        )
+        self.assertEqual(rc, 0)
+        report = json.loads(output)
+        self.assertIsInstance(report, list)
+        self.assertEqual([entry["resource"] for entry in report], ["sno1", "sno2"])
+        self.assertEqual(self.stored_attrs("sno", "sno1"), {})
+        rc, output, _ = self.set_attr_result("sno", "--all", "--json")
+        self.assertEqual(rc, 1)
+        rc, output, _ = self.set_attr_result(
+            "sno", "--all", "--json", "--unset", "has_radio"
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(output), [])
+
+    def test_restore_command_helper(self):
+        self.assertEqual(
+            attrs.restore_command("sno", "s1", {}),
+            "dci-queue set-attr sno s1 --clear",
+        )
+        previous = {"build_id": "0012", "cpu": 4.18, "has_radio": True}
+        line = attrs.restore_command("sno", "s1", previous)
+        self.assertIn("'{\"", line)
+        argv = shlex.split(line)
+        self.assertEqual(argv[:5], ["dci-queue", "set-attr", "sno", "s1", "--clear"])
+        self.assertEqual(argv[5], json.dumps(previous, sort_keys=True))
+
+    def test_save_attrs_replace_mode(self):
+        self.add_pool_with_resources("sno", "sno1")
+        attrs.save_attrs(self.queue_dir, "sno", "sno1", {"a": 1})
+        self.assertEqual(attrs.load_attrs(self.queue_dir, "sno", "sno1"), {"a": 1})
+        attrs.save_attrs(self.queue_dir, "sno", "sno1", {"b": "0012"}, replace=True)
+        stored = attrs.load_attrs(self.queue_dir, "sno", "sno1")
+        self.assertEqual(stored, {"b": "0012"})
+        self.assertIsInstance(stored["b"], str)
+        attrs.save_attrs(self.queue_dir, "sno", "sno1", {"c": True})
+        self.assertEqual(
+            attrs.load_attrs(self.queue_dir, "sno", "sno1"),
+            {"b": "0012", "c": True},
+        )
 
     def test_set_attr_json_object_assignment(self):
         self.add_pool_with_resources("sno", "sno1")
@@ -1976,7 +2208,9 @@ fi
         with redirect_stderr(stderr):
             rc, output = self.set_attr("sno", "--all", "--unset", "installed")
         self.assertEqual(rc, 0)
-        self.assertEqual(stderr.getvalue(), "")
+        self.assertEqual(
+            stderr.getvalue(), "sno1: 1 removed: installed\nsno2: 0 removed\n"
+        )
         self.assertEqual(
             output,
             "1 resource updated: sno1\n"

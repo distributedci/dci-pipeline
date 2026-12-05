@@ -94,7 +94,7 @@ _dci_queue() {
                 opts="-f --force"
                 ;;
             set-attr)
-                opts="-h --help --all --unset --clear --no-restore"
+                opts="-h --help --all --unset --clear --no-restore --json"
                 ;;
             *)
                 return 0

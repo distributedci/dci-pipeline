@@ -43,7 +43,9 @@ def validate_value(value):
         if value == "":
             raise ValueError("empty value")
         if "'" in value:
-            raise ValueError("a single quote is not allowed in a text value")
+            raise ValueError(
+                "a single quote is not allowed in a text value: %s" % value
+            )
         return value
     if not is_scalar(value):
         raise ValueError("only scalar values can be declared")
@@ -96,6 +98,21 @@ def format_value(value):
     if isinstance(value, (int, float)):
         return str(value)
     return '"%s"' % value
+
+
+def format_attributes(declared):
+    """Render declared attributes as the sorted ``key = value`` lines shown.
+
+    Keys are padded to the width of the longest one so that show-attr and the
+    destructive-write report of set-attr render exactly the same lines.
+    """
+    if not declared:
+        return []
+    width = max(len(key) for key in declared)
+    return [
+        "%s = %s" % (key.ljust(width), format_value(declared[key]))
+        for key in sorted(declared)
+    ]
 
 
 def is_scalar(value):
@@ -178,9 +195,14 @@ def save_attrs(top_dir, pool, resource, attrs, replace=False):
 def restore_command(pool, resource, previous):
     """Return the command line that restores a given attribute snapshot.
 
-    The whole snapshot is passed as a JSON object to --clear, which is the
-    only form restoring it exactly: merging new values would leave behind
-    the keys the wiped command added.
+    The whole snapshot is passed as a single-quoted JSON object to --clear,
+    which is the only form restoring it exactly. A plain object assignment
+    would merge, so it would leave behind the keys the wiped command added
+    (for instance an assignment that introduced a new key), and a previously
+    undeclared resource cannot be expressed as an empty object at all, which
+    is why an empty snapshot prints a bare --clear instead. The object stays
+    single-quoted so that the shell keeps it as one argument and the stored
+    types survive the paste.
     """
     target = "dci-queue set-attr %s %s" % (shlex.quote(pool), shlex.quote(resource))
     if not previous:

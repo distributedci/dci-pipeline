@@ -1360,12 +1360,54 @@ $ dci-queue show-attr sno server05-sno
 has_radio = true
 ```
 
+A destructive write (`--unset` or `--clear`) also reports on standard error
+what it removed and what remains, while the restore lines stay the only
+standard output. The report names the removed keys (`0 removed` when nothing
+was erased) and then lists the resulting values, one `key = value` line per
+attribute, exactly as `show-attr` renders them:
+
+```ShellSession
+$ dci-queue set-attr sno server05-sno --clear installed=false
+4 removed: build_id ocp_series ocp_version version
+installed = false
+dci-queue set-attr sno server05-sno --clear '{"build_id": "legacy-42", "installed": false, "ocp_series": 4.18, "ocp_version": "4.18.6", "version": "4.18.6"}'
+$ dci-queue set-attr sno server05-sno --unset fec
+0 removed
+installed = false
+```
+
+A bare `--clear` erases every declared value, so the resource is left
+undeclared and matches no selector until a value is declared again. The
+command warns about that on standard error, even when `--no-restore` or
+`--json` is used, because the warning is not a restore line.
+
 A text value cannot contain a single quote, because the restore line wraps
 the JSON object it prints between single quotes and such a value could not be
-read back.
+read back. The refusal names the offending value, so the error points at the
+exact assignment to fix.
 
 The store is plain JSON on a shared host, and the restore lines echo the
 declared values, so credentials must never be declared as attributes.
+
+#### Machine-readable write report
+
+`--json` prints the write report as JSON on standard output and nothing else
+there: no summary line, no restore line and no removed report (the removed
+report stays on standard error). A targeted write prints one object with the
+`pool`, the `resource`, the sorted `cleared` keys, the resulting `attributes`
+and the `restore` command line, which is `null` when `--no-restore` is used or
+when nothing changed:
+
+```ShellSession
+$ dci-queue set-attr sno server05-sno --json --clear '{"installed": false}'
+{"attributes": {"installed": false}, "cleared": ["cpu", "has_radio"], "pool": "sno", "resource": "server05-sno", "restore": "dci-queue set-attr sno server05-sno --clear '{\"cpu\": 4.18, \"has_radio\": true}'"}
+$ dci-queue set-attr sno server05-sno --json --no-restore --unset cpu
+{"attributes": {"installed": false}, "cleared": ["cpu"], "pool": "sno", "resource": "server05-sno", "restore": null}
+```
+
+With `--all`, the report is an array holding one object per changed resource,
+and an empty array (`[]`) when nothing changed. Errors keep going to standard
+error with a non-zero status and print no report.
 
 #### Applying the same change to a whole pool
 
@@ -1406,7 +1448,9 @@ dci-queue set-attr sno_baremetal sno1 --clear '{"installed": false}'
 assignment, `--unset` or `--clear` is refused. Nothing is written before the
 whole command line is understood, an empty pool reports `0 resources updated`
 and creates nothing, and `--no-restore` works with `--all` too, which keeps a
-bulk change quiet in a script.
+bulk change quiet in a script. A bulk destructive write prefixes each line of
+the removed report with the resource name, and a bare `--all --clear` warns
+once per resource that it is left undeclared.
 
 Two decisions are worth knowing:
 
