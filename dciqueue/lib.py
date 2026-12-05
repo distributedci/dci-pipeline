@@ -162,13 +162,22 @@ def get_seq(args):
     return first, next
 
 
+def error(msg):
+    """Emit the one diagnostic shape of the queue.
+
+    The message is logged and printed unchanged on stderr so that a caller
+    reading either stream sees the same text.
+    """
+    log.error(msg)
+    print(msg, file=sys.stderr)
+
+
 def check_pool(top_dir, pool):
+    """Tell whether a pool exists, reporting a message about the pool alone."""
     for key in ("pool", "queue", "available", "log"):
         d = os.path.join(top_dir, key, pool)
         if not os.path.exists(d):
-            msg = "Directory %s doesn't exist. Use add-pool to create it." % (d,)
-            log.error(msg)
-            print(msg, file=sys.stderr)
+            error("Directory %s doesn't exist. Use add-pool to create it." % (d,))
             return False
     return True
 

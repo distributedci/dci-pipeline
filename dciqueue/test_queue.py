@@ -18,6 +18,7 @@ import io
 import json
 import multiprocessing
 import os
+import re
 import shlex
 import shutil
 import subprocess
@@ -28,7 +29,16 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
-from dciqueue import assignment, attrs, lib, main, run_cmd, schedule_cmd
+from dciqueue import (
+    assignment,
+    attrs,
+    lib,
+    main,
+    pool_spec,
+    run_cmd,
+    schedule_cmd,
+    set_attr_cmd,
+)
 
 
 def set_attr_worker(top_dir, pool, resource, assignment):
@@ -1468,6 +1478,23 @@ fi
         rc, output = self.set_attr(pool, resource, *assignments)
         self.assertEqual(rc, 0, output)
 
+    def run_queue(self, *argv):
+        """Run a dci-queue command and capture both output streams."""
+        stdout, stderr = io.StringIO(), io.StringIO()
+        with redirect_stdout(stdout), redirect_stderr(stderr):
+            rc = main.main(["dci-queue"] + list(argv))
+        return rc, stdout.getvalue(), stderr.getvalue()
+
+    def set_attr_rc(self, pool, resource, *assignments):
+        """Run a set-attr command and return its exit status."""
+        rc, _, _ = self.run_queue("set-attr", pool, resource, *assignments)
+        return rc
+
+    def assert_stderr_line(self, stderr, message):
+        """Assert a diagnostic line appears verbatim on stderr."""
+        lines = [line for line in stderr.splitlines() if line == message]
+        self.assertTrue(lines, "missing %r in %r" % (message, stderr))
+
     def test_add_pool_creates_attr_store(self):
         self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
         self.dir_exists("attr", "sno")
@@ -1726,14 +1753,16 @@ fi
 
     def test_set_attr_refuses_text_with_a_single_quote(self):
         self.add_pool_with_resources("sno", "sno1")
+        stderr = self.assert_refused(
+            "sno", "sno1", "name=it's", message="Invalid attribute specification"
+        )
+        self.assertIn("attribute 'name' has an invalid value", stderr)
+        self.assertIn("a single quote is not allowed in a text value: it's", stderr)
+        self.doesnt_exist("attr", "sno", "sno1")
         expected = (
             "Invalid value for name: a single quote is not allowed "
             "in a text value: it's"
         )
-        stderr = self.assert_refused("sno", "sno1", "name=it's", message=expected)
-        self.assertIn("it's", stderr)
-        self.assertIn("single quote", stderr)
-        self.doesnt_exist("attr", "sno", "sno1")
         self.assert_refused("sno", "sno1", '{"name": "it\'s"}', message=expected)
         self.doesnt_exist("attr", "sno", "sno1")
 
@@ -2054,8 +2083,14 @@ fi
     def test_set_attr_refuses_a_bare_scalar(self):
         self.add_pool_with_resources("sno", "sno1")
         for argument in ("5", "true", "null", '"text"'):
+            # Without an '=' the argument is read by the pool_spec key=value
+            # parser, which refuses it as a malformed attribute specification.
             self.assert_refused(
-                "sno", "sno1", argument, message=assignment.SCALAR_SHAPE
+                "sno",
+                "sno1",
+                argument,
+                message="Invalid attribute specification '%s': "
+                "attribute '%s' is missing '='" % (argument, argument),
             )
         self.doesnt_exist("attr", "sno", "sno1")
 
@@ -2706,6 +2741,195 @@ fi
                 self.assertEqual(
                     output, "No declared values on the sno/server06-sno resource.\n"
                 )
+
+    # --- pool specifications ------------------------------------------------
+    #
+    # Every refusal names the offending part and quotes the whole
+    # specification, and no message knows anything about a name.
+
+    def malformed_spec(self, spec, message):
+        """Assert a malformed specification is refused before any queue write."""
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        rc, stdout, stderr = self.run_queue("schedule", spec, "echo", "@RESOURCE")
+        self.assertEqual(rc, 1, spec)
+        self.assert_stderr_line(stderr, message)
+        self.doesnt_exist("queue", "sno", "1")
+
+    def test_spec_without_equal_is_refused(self):
+        self.malformed_spec(
+            "sno+has_radio",
+            "Invalid pool specification 'sno+has_radio': "
+            "attribute 'has_radio' is missing '='",
+        )
+
+    def test_spec_with_empty_value_is_refused(self):
+        self.malformed_spec(
+            "sno+installed=",
+            "Invalid pool specification 'sno+installed=': "
+            "attribute 'installed' has an empty value",
+        )
+
+    def test_spec_with_stray_separator_is_refused(self):
+        self.malformed_spec(
+            "sno+has_radio=true,,ptp=true",
+            "Invalid pool specification 'sno+has_radio=true,,ptp=true': "
+            "attribute '' is empty",
+        )
+
+    def test_spec_with_invalid_name_character_is_refused(self):
+        self.malformed_spec(
+            "sno+has radio=true",
+            "Invalid pool specification 'sno+has radio=true': "
+            "attribute 'has radio' has an invalid character",
+        )
+
+    def test_spec_with_repeated_name_is_refused(self):
+        self.malformed_spec(
+            "sno+ptp=true,ptp=false",
+            "Invalid pool specification 'sno+ptp=true,ptp=false': "
+            "attribute 'ptp' is repeated",
+        )
+
+    def test_spec_with_unparsable_value_is_refused(self):
+        self.malformed_spec(
+            "sno+cpu=inf",
+            "Invalid pool specification 'sno+cpu=inf': "
+            "attribute 'cpu' has an invalid value: non finite value",
+        )
+
+    def test_malformed_extra_pool_spec_is_refused(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "other"]), 0)
+        rc, _, stderr = self.run_queue(
+            "schedule", "-e", "other+cpu=nan", "sno", "echo", "@RESOURCE"
+        )
+        self.assertEqual(rc, 1)
+        self.assert_stderr_line(
+            stderr,
+            "Invalid pool specification 'other+cpu=nan': "
+            "attribute 'cpu' has an invalid value: non finite value",
+        )
+        self.doesnt_exist("queue", "sno", "1")
+
+    def test_refusals_use_one_template_for_any_name(self):
+        for name in ("ptp", "installed", "brand_new_key", "x-1.y_2", "n" * 60):
+            spec = "sno+%s" % name
+            with self.assertRaises(ValueError) as raised:
+                pool_spec.parse(spec)
+            self.assertEqual(
+                str(raised.exception),
+                "Invalid pool specification '%s': attribute '%s' is missing '='"
+                % (spec, name),
+            )
+            spec = "sno+%s=" % name
+            with self.assertRaises(ValueError) as raised:
+                pool_spec.parse(spec)
+            self.assertEqual(
+                str(raised.exception),
+                "Invalid pool specification '%s': attribute '%s' has an empty value"
+                % (spec, name),
+            )
+
+    def test_unknown_name_is_accepted_silently(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server05-sno"]), 0
+        )
+        rc, stdout, stderr = self.run_queue(
+            "set-attr", "sno", "server05-sno", "brand_new_key=42"
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            self.stored_attrs("sno", "server05-sno"), {"brand_new_key": 42}
+        )
+        rc, stdout, stderr = self.run_queue(
+            "schedule", "sno+brand_new_key=42", "echo", "@RESOURCE"
+        )
+        self.assertEqual(rc, 0)
+        for text in (stdout, stderr):
+            self.assertNotIn("unknown", text.lower())
+            self.assertNotIn("not declared", text.lower())
+            self.assertNotIn("did you mean", text.lower())
+        self.file_exists("queue", "sno", "1")
+        with open(os.path.join(self.queue_dir, "queue", "sno", "1")) as fd:
+            queued = json.load(fd)
+        self.assertEqual(queued["requirements"], {"sno": {"brand_new_key": 42}})
+
+    def test_installed_value_reads_back_typed(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(self.set_attr_rc("sno", "server05-sno", "installed=true"), 0)
+        self.assertIs(self.stored_attrs("sno", "server05-sno")["installed"], True)
+        rc, stdout, stderr = self.run_queue("show-attr", "sno", "server05-sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout, "installed = true\n")
+        for text in (stdout, stderr):
+            self.assertNotIn("ready", text.lower())
+
+    def test_hand_created_marker_needs_no_values(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        path = lib.resource_path(self.queue_dir, "sno", "byhand")
+        open(path, "w").close()
+        lib.make_available(self.queue_dir, "sno", "byhand")
+        rc, stdout, stderr = self.run_queue("list", "sno")
+        self.assertEqual(rc, 0)
+        self.assertIn("byhand", stdout)
+        rc, stdout, stderr = self.run_queue("show-attr", "sno", "byhand")
+        self.assertEqual(rc, 0)
+        self.assertEqual(stdout, "No declared values on the sno/byhand resource.\n")
+        self.assertEqual(self.run_queue("schedule", "sno", "echo", "@RESOURCE")[0], 0)
+        self.assertEqual(self.run_queue("run", "sno")[0], 0)
+        self.doesnt_exist("queue", "sno", "1")
+
+    def test_misspelt_requirement_leaves_the_job_queued(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "sno"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "add-resource", "sno", "server05-sno"]), 0
+        )
+        self.assertEqual(self.set_attr_rc("sno", "server05-sno", "has_radio=true"), 0)
+        rc, _, _ = self.run_queue(
+            "schedule", "sno+has_radioo=true", "echo", "@RESOURCE"
+        )
+        self.assertEqual(rc, 0)
+        rc, stdout, stderr = self.run_queue("run", "sno")
+        self.assertEqual(rc, 0)
+        self.file_exists("queue", "sno", "1")
+        self.link_exists("available", "sno", "server05-sno")
+        for text in (stdout, stderr):
+            self.assertNotIn("has_radioo", text)
+            self.assertNotIn("suggest", text.lower())
+
+    def test_pool_diagnostic_stays_a_pool_diagnostic(self):
+        missing = os.path.join(self.queue_dir, "pool", "nopool")
+        rc, _, stderr = self.run_queue("schedule", "nopool", "echo", "@RESOURCE")
+        self.assertEqual(rc, 1)
+        self.assert_stderr_line(
+            stderr,
+            "Directory %s doesn't exist. Use add-pool to create it." % missing,
+        )
+        rc, _, stderr = self.run_queue("set-attr", "nopool", "res", "a=b")
+        self.assertEqual(rc, 1)
+        self.assert_stderr_line(
+            stderr,
+            "Directory %s doesn't exist. Use add-pool to create it." % missing,
+        )
+
+    def test_no_vocabulary_of_names_in_the_queue(self):
+        forbidden = (
+            "vocabular",
+            "catalog",
+            "reserved",
+            "suggest",
+            "did you mean",
+            "probably",
+        )
+        for module in (pool_spec, schedule_cmd, set_attr_cmd):
+            with open(module.__file__) as fd:
+                source = fd.read().lower()
+            for word in forbidden:
+                self.assertNotIn(word, source, "%s in %s" % (word, module.__file__))
+            # 'unknown' is the legitimate wording of a new name; a list of
+            # names the queue would call 'known' is what must never appear.
+            self.assertIsNone(re.search(r"(?<!un)known", source), module.__file__)
 
 
 if __name__ == "__main__":
