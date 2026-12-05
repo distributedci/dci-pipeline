@@ -710,6 +710,27 @@ $ dci-pipeline-check <change URL> -p pool ocp-vanilla
 $ dci-queue schedule wrkld -- env QUEUE_TOKEN=@RESOURCE dci-pipeline-check <change URL> -p cluster /path/to/kubeconfig workload
 ```
 
+A hint can carry a pool specification using the `Test<name>+<attr>=<value>:`
+syntax:
+
+```Text
+TestLab+installed=true: ocp-vanilla
+```
+
+The specification is appended to the pool given by the `-p` option of the
+section command, so the example above runs:
+
+```ShellSession
+$ dci-pipeline-check <change URL> -p pool+installed=true ocp-vanilla
+```
+
+Two hints for the same section with different specifications both
+launch a job. The section command must have a `-p <pool>` option to carry
+the specification, otherwise the hint is skipped with a warning on
+standard error. Only the booking receives the specification:
+`dci-queue run` still takes a bare pool name, and the `DCI_QUEUE` and
+`DCI_QUEUE_RES` variables keep the bare pool name.
+
 ### no-check and force-check
 
 You can also specify a `Test-Hint:` field in the description of your
@@ -946,7 +967,7 @@ expressions are expanded with the values of the event:
 | `@base_ref` | base branch of the pull request |
 | `@head_ref` | head branch of the pull request |
 | `@sha` | head commit of the pull request |
-| `@hints` | handled test hint names, joined with `\|` |
+| `@hints` | handled test hint names, joined with `\|` and optionally followed by a `+<attr>=<value>` specification |
 
 `@QUEUE` and `@RESOURCE` are left untouched for `dci-queue` and
 `dci-pipeline-check`.

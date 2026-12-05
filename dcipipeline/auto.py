@@ -17,6 +17,13 @@
 %(prog)s - Parse stdin for strings like:
 
 Test<name>: <dci-pipeline args>
+Test<name>+<attr>=<value>: <dci-pipeline args>
+
+The optional +<attr>=<value> specification is appended to the pool given
+with the -p option of the configured command, so that a single section
+can book a pool with a requirement, for example:
+
+Test<name>+installed=true: <dci-pipeline args>
 
 According to the configuration in the file ~/.config/dci-pipeline/auto.conf
 which is an ini file with sections like:
@@ -47,7 +54,9 @@ import shlex
 import subprocess
 import sys
 
-_TEST_PIPELINE_RE = re.compile(r"Test(?P<name>\w+):\s*(?P<args>.*)")
+_TEST_PIPELINE_RE = re.compile(
+    r"Test(?P<name>\w+)(?:\+(?P<spec>[^:\s]+))?:\s*(?P<args>.*)"
+)
 
 CONFIG_PATH = "~/.config/dci-pipeline/auto.conf"
 
@@ -70,13 +79,37 @@ def cleanup(args):
 
 
 def parse_description(description):
-    "Extract lines like Test<name>: <dci-pipeline args>"
+    """Extract lines like Test<name>: <dci-pipeline args>.
+
+    Return a mapping keyed by (name, spec) where spec is the empty string
+    when the hint carries no +<attr>=<value> specification. Two hints for
+    the same section with different specifications are kept apart so that
+    both of them launch a job.
+    """
     ret = {}
     for line in description.splitlines():
         match = _TEST_PIPELINE_RE.match(line)
         if match:
-            ret[match.group("name")] = shlex.split(cleanup(match.group("args")))
+            key = (match.group("name"), cleanup(match.group("spec") or ""))
+            ret[key] = shlex.split(cleanup(match.group("args")))
     return ret
+
+
+def apply_spec(cmd, spec):
+    """append a hint specification to the -p pool of a command.
+
+    Return the updated command, or None when the command has no -p
+    option to carry the specification.
+    """
+    try:
+        index = cmd.index("-p")
+    except ValueError:
+        return None
+    if index + 1 >= len(cmd):
+        return None
+    cmd = list(cmd)
+    cmd[index + 1] = f"{cmd[index + 1]}+{spec}"
+    return cmd
 
 
 def main(argv=sys.argv):
@@ -112,12 +145,22 @@ def main(argv=sys.argv):
     config = load_config()
     pipelines = parse_description(args.infile.read())
     nb = 0
-    for name, pipeline_args in pipelines.items():
+    for (name, spec), pipeline_args in pipelines.items():
         if name in config and "cmd" in config[name]:
             cmd = (
                 shlex.split(config[name]["cmd"].replace("@URL", args.url))
                 + pipeline_args
             )
+            if spec:
+                spec_cmd = apply_spec(cmd, spec)
+                if spec_cmd is None:
+                    print(
+                        f"warning: no '-p <pool>' option in the command for "
+                        f"Test{name}+{spec}, skipping the hint",
+                        file=sys.stderr,
+                    )
+                    continue
+                cmd = spec_cmd
             print(
                 f"+ {' '.join(cmd)}",
                 file=sys.stderr,

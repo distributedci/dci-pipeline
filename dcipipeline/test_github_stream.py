@@ -23,6 +23,7 @@ command, except for the tests of the command runner itself.
 import json
 import logging
 import pathlib
+import re
 
 import pytest
 import yaml
@@ -1648,6 +1649,22 @@ repos:
     runner.calls.clear()
     engine.process(make_event(pr_payload(body="TestNothing: nope")))
     assert runner.calls == []
+
+
+def test_hints_pattern_accepts_a_pool_specification():
+    rendered = github_stream.render("^Test(@hints):", {}, ["Bos2"])
+    assert re.search(rendered, "TestBos2: control-plane", re.MULTILINE)
+    assert re.search(rendered, "TestBos2+installed=true: control-plane", re.MULTILINE)
+    assert not re.search(rendered, "TestBos2b: control-plane", re.MULTILINE)
+    assert not re.search(rendered, "TestOther: control-plane", re.MULTILINE)
+
+
+def test_specification_hint_selects_the_hints_rule_and_launches(tmp_path):
+    body = "TestBos2+installed=true: control-plane"
+    runner = FakeRunner()
+    engine, _, _, _ = build(tmp_path, PR_BODY_CONFIG, runner=runner, hints=("Bos2",))
+    engine.process(make_event(pr_payload(action="opened", body=body)))
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, body)]
 
 
 def test_render_keeps_the_pass_through_variables():
