@@ -30,3 +30,64 @@ jobs:
       - name: Check the unit is enabled by default.target
         run: |
           grep -q '^WantedBy=default.target$' systemd/dci-github-stream@.service
+
+      - name: Check the unit restart and environment settings
+        run: |
+          unit=systemd/dci-github-stream@.service
+          for expected in \
+            'StartLimitIntervalSec=' \
+            'StartLimitBurst=' \
+            'WorkingDirectory=%h' \
+            'EnvironmentFile=-%h'; do
+            if ! grep -q "^$expected" "$unit"; then
+              echo "::error::$unit is missing a line starting with $expected"
+              exit 1
+            fi
+          done
+          if grep -q 'network-online.target' "$unit"; then
+            echo "::error::$unit must not rely on network-online.target in the user manager"
+            exit 1
+          fi
+
+  packaging:
+    name: Verify the RPM spec and packaging
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install rpm-build
+        run: dnf install -y rpm-build
+
+      - name: Verify the spec expands and ships the new files
+        run: |
+          rpmspec -P dci-pipeline.spec > /tmp/spec.txt
+          spec_version=$(rpmspec -q --qf '%{VERSION}' dci-pipeline.spec)
+          setup_version=$(sed -n 's/^ *version="\([^"]*\)".*/\1/p' setup.py)
+          if [ -z "$setup_version" ]; then
+            echo "::error::cannot read the version from setup.py"
+            exit 1
+          fi
+          if [ "$spec_version" != "$setup_version" ]; then
+            echo "::error::dci-pipeline.spec says $spec_version but setup.py says $setup_version"
+            exit 1
+          fi
+          userunitdir=$(rpm --eval '%{_userunitdir}')
+          bindir=$(rpm --eval '%{_bindir}')
+          check_artifact() {
+            for artifact in "$1" "$2"; do
+              if grep -qF "$artifact" /tmp/spec.txt; then
+                return 0
+              fi
+            done
+            echo "::error::$3 is not installed by dci-pipeline.spec"
+            return 1
+          }
+          check_artifact \
+            '%{_userunitdir}/dci-github-stream@.service' \
+            "${userunitdir}/dci-github-stream@.service" \
+            'dci-github-stream@.service'
+          check_artifact \
+            '%{_bindir}/dci-install-github-stream-service' \
+            "${bindir}/dci-install-github-stream-service" \
+            'dci-install-github-stream-service'

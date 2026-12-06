@@ -45,8 +45,12 @@ Sub-commands:
   status     report the state of the instance (--json for one object)
   uninstall  disable and stop the unit, keeping the two data files
 
-The rules are validated with `dci-github-stream --check-config` before
-anything is written or any systemd command is run.
+Every sub-command accepts the global --dry-run option: it prints the
+planned actions (environment file, unit template, systemctl commands and
+linger state) without writing any file and without running any systemd
+command. The rules are validated with `dci-github-stream --check-config`
+before anything is written or any systemd command is run, --dry-run
+included, so an invalid configuration still fails loudly.
 """
 
 import argparse
@@ -363,6 +367,41 @@ def print_linger_error(user):
     )
 
 
+def dry_run(args):
+    "return True when the sub-command only has to print its plan"
+    return bool(getattr(args, "dry_run", False))
+
+
+def print_install_plan(instance, env, source, template, args):
+    "print what install would do, without doing it"
+    unit = unit_name(instance)
+    user = current_user()
+    try:
+        unchanged = read_env_content(env) == env_content(source)
+    except OSError:
+        unchanged = False
+    print("dry run:        no file is written and no systemd command is run")
+    print(f"env file:       {env} ({'unchanged' if unchanged else 'would be written'})")
+    print(f"transport:      {source}")
+    print(f"unit template:  {template}")
+    print("systemctl --user daemon-reload")
+    print(f"systemctl --user enable {unit}")
+    print(f"systemctl --user {'restart' if args.restart else 'start'} {unit}")
+    if args.linger:
+        print(f"loginctl enable-linger {user} (only when linger is disabled)")
+    else:
+        print(f"linger:         unchanged for {user} (pass --linger to enable it)")
+
+
+def print_uninstall_plan(instance):
+    "print what uninstall would do, without doing it"
+    unit = unit_name(instance)
+    print("dry run:        no systemd command is run and no file is removed")
+    print(f"systemctl --user disable --now {unit}")
+    print(f"kept file:      {rules_file(instance)}")
+    print(f"kept file:      {env_file(instance)}")
+
+
 #
 # sub-commands
 #
@@ -410,6 +449,10 @@ def command_install(args):
             f"no transport command: pass --source 'mosquitto_sub ...' or set "
             f"{ENV_VAR} in {env}"
         )
+    if dry_run(args):
+        print_install_plan(instance, env, source, template, args)
+        return 0
+
     written = write_env_file(env, env_content(source))
     print(f"env file:       {env} ({'written' if written else 'unchanged'})")
 
@@ -471,6 +514,9 @@ def command_uninstall(args):
     "disable and stop the user service, keeping the data files"
     instance = args.instance
     unit = unit_name(instance)
+    if dry_run(args):
+        print_uninstall_plan(instance)
+        return 0
     result = systemctl("disable", "--now", unit)
     if result.returncode != 0:
         print(
@@ -498,6 +544,15 @@ def build_parser():
         default=argparse.SUPPRESS,
         help=f"name of the instance (default: {DEFAULT_INSTANCE})",
     )
+    common.add_argument(
+        "--dry-run",
+        action="store_true",
+        default=argparse.SUPPRESS,
+        help=(
+            "print the planned actions without writing any file nor running "
+            "systemctl or loginctl"
+        ),
+    )
     parser = argparse.ArgumentParser(
         prog=PROG,
         description="install dci-github-stream as a systemd user service",
@@ -511,6 +566,10 @@ def build_parser():
         "install",
         parents=[common],
         help="write the environment file and enable and start the unit",
+        description=(
+            "validate the rules, write the environment file and enable and "
+            "start the unit; with --dry-run, only print the planned actions"
+        ),
     )
     install.add_argument(
         "--source",
@@ -522,8 +581,14 @@ def build_parser():
     )
     install.add_argument(
         "--rules",
+        "--config",
+        dest="rules",
         default=None,
-        help="rules file (default: ~/.config/dci-pipeline/<instance>-stream.yml)",
+        help=(
+            "rules file "
+            "(default: ~/.config/dci-pipeline/<instance>-stream.yml); "
+            "--config is an alias of --rules"
+        ),
     )
     install.add_argument(
         "--linger",
@@ -569,6 +634,7 @@ def main(argv=None):
     except InstallerError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
         return 2
+    args.dry_run = bool(getattr(args, "dry_run", False))
     try:
         return args.func(args)
     except InstallerError as exc:

@@ -837,6 +837,7 @@ Install an instance, look at its state and remove it:
 
 ```ShellSession
 $ dci-install-github-stream-service install --source 'mosquitto_sub -h mqtt.example.com -t github/webhooks'
+$ dci-install-github-stream-service --dry-run install --source 'mosquitto_sub -h mqtt.example.com -t github/webhooks'
 $ dci-install-github-stream-service status
 $ dci-install-github-stream-service uninstall
 ```
@@ -849,6 +850,14 @@ than 0.18.0), writes the environment file byte for byte with mode 0600
 user manager, enables the unit and starts it only when it is not already
 running. It never uses `sudo` and never restarts a running unit unless
 `--restart` is given.
+
+Every sub-command accepts the global `--dry-run` option: it prints the
+planned actions (environment file path and transport, unit template path,
+the `systemctl --user daemon-reload`, `enable` and `start` commands, and
+the linger state) but writes no file and runs no `systemctl`/`loginctl`
+command. The `--check-config` validation still runs, so a broken rules
+file makes `--dry-run` fail with a non-zero exit status and the same
+message as a real install.
 
 A user service stops at logout unless its user has linger enabled. Pass
 `--linger` to `install` to try enabling it; when linger stays disabled
@@ -1918,16 +1927,19 @@ linger affects it.
 Usage:
 
 ```ShellSession
-$ dci-install-github-stream-service [--instance NAME] install [--source CMD] [--rules FILE] [--linger] [--restart]
-$ dci-install-github-stream-service [--instance NAME] status [--json]
-$ dci-install-github-stream-service [--instance NAME] uninstall
+$ dci-install-github-stream-service [--instance NAME] [--dry-run] install [--source CMD] [--rules FILE] [--linger] [--restart]
+$ dci-install-github-stream-service [--instance NAME] [--dry-run] status [--json]
+$ dci-install-github-stream-service [--instance NAME] [--dry-run] uninstall
 ```
 
 The instance name defaults to `github`. It selects the unit instance
 (`dci-github-stream@<instance>.service`) and the two data files
 `~/.config/dci-pipeline/<instance>-stream.yml` (rules) and
 `~/.config/dci-pipeline/<instance>-stream` (transport environment file).
-`--rules` points `install` at another rules file.
+`--rules` points `install` at another rules file (`--config` is an
+alias). `--dry-run` prints the planned actions of the sub-command without
+writing a file nor running `systemctl`/`loginctl`; the rules validation
+still runs.
 
 The installer only works on the current user: it calls `systemctl --user`
 and `loginctl`, never `sudo`, and it writes nothing outside the home

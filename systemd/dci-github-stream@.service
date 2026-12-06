@@ -16,13 +16,14 @@
 [Unit]
 Description=DCI GitHub stream (%i)
 Documentation=https://github.com/distributedci/dci-pipeline
-After=network-online.target
-Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=5
 
 [Service]
 Type=simple
+WorkingDirectory=%h
 SyslogIdentifier=dci-github-stream-%i
-EnvironmentFile=%h/.config/dci-pipeline/%i-stream
+EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
 # The transport command is the only thing the environment file provides.
 # It is expanded by the shell on purpose so that a command line with
 # arguments and pipes works unchanged. $$ keeps the expansion to bash.
@@ -33,6 +34,7 @@ ExecStart=/bin/bash -c 'test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-gi
 Restart=always
 RestartSec=10
 RestartPreventExitStatus=78
+TimeoutStopSec=20
 
 [Install]
 WantedBy=default.target

@@ -439,10 +439,103 @@ def test_the_wrapper_is_an_executable_script():
 
 def test_the_unit_template_is_shipped_and_referenced():
     unit = (ROOT / "systemd" / service.UNIT_TEMPLATE).read_text(encoding="utf-8")
-    assert "EnvironmentFile=%h/.config/dci-pipeline/%i-stream" in unit
+    assert "EnvironmentFile=-%h/.config/dci-pipeline/%i-stream" in unit
     assert "RestartPreventExitStatus=78" in unit
     assert "WantedBy=default.target" in unit
+    assert "WorkingDirectory=%h" in unit
+    assert "StartLimitIntervalSec=" in unit
+    assert "StartLimitBurst=" in unit
+    assert "TimeoutStopSec=" in unit
+    assert "network-online.target" not in unit
     assert "/home" not in unit
+
+
+def test_install_dry_run_writes_nothing_and_calls_no_systemctl(sandbox, capsys):
+    rules = sandbox.write_rules()
+    assert (
+        service.main(
+            [
+                "prog",
+                "install",
+                "--dry-run",
+                "--source",
+                SOURCE,
+                "--linger",
+                "--rules",
+                str(rules),
+            ]
+        )
+        == 0
+    )
+    assert not service.env_file(service.DEFAULT_INSTANCE).exists()
+    assert not sandbox.calls_with("systemctl ")
+    assert not sandbox.calls_with("loginctl ")
+    out = capsys.readouterr().out
+    assert str(service.env_file(service.DEFAULT_INSTANCE)) in out
+    assert SOURCE in out
+    assert str(sandbox.units / service.UNIT_TEMPLATE) in out
+    assert "systemctl --user daemon-reload" in out
+    assert f"systemctl --user enable {service.unit_name('github')}" in out
+    assert f"systemctl --user start {service.unit_name('github')}" in out
+    assert f"dci-github-stream --check-config --config {rules}" in sandbox.calls()
+
+
+def test_install_dry_run_with_an_invalid_configuration_writes_nothing(
+    sandbox, monkeypatch, capsys
+):
+    rules = sandbox.write_rules()
+    # a pre-existing enabled and active unit must be left alone
+    (sandbox.state / "enabled").touch()
+    (sandbox.state / "active").touch()
+    monkeypatch.setenv("FAKE_CHECK_RC", "1")
+    assert (
+        service.main(
+            ["prog", "install", "--dry-run", "--source", SOURCE, "--rules", str(rules)]
+        )
+        != 0
+    )
+    assert not service.env_file(service.DEFAULT_INSTANCE).exists()
+    assert not sandbox.calls_with("systemctl ")
+    assert (sandbox.state / "enabled").is_file()
+    assert (sandbox.state / "active").is_file()
+    assert "invalid" in capsys.readouterr().err
+
+
+def test_install_accepts_config_as_an_alias_of_rules(sandbox):
+    rules = sandbox.write_rules()
+    assert (
+        service.main(
+            [
+                "prog",
+                "install",
+                "--dry-run",
+                "--source",
+                SOURCE,
+                "--config",
+                str(rules),
+            ]
+        )
+        == 0
+    )
+    assert f"dci-github-stream --check-config --config {rules}" in sandbox.calls()
+
+
+def test_uninstall_dry_run_keeps_the_unit_enabled(sandbox, capsys):
+    rules = sandbox.write_rules()
+    assert (
+        service.main(
+            ["prog", "install", "--source", SOURCE, "--linger", "--rules", str(rules)]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    sandbox.log.write_text("", encoding="utf-8")
+    assert service.main(["prog", "uninstall", "--dry-run"]) == 0
+    assert (sandbox.state / "enabled").is_file()
+    assert (sandbox.state / "active").is_file()
+    assert not sandbox.calls_with("systemctl ")
+    out = capsys.readouterr().out
+    assert f"systemctl --user disable --now {service.unit_name('github')}" in out
 
 
 # test_github_stream_service.py ends here
