@@ -25,12 +25,12 @@ Once `dci-pipeline` package is installed, the files and resources you can find i
 - `/etc/sysconfig` folder contains the content of `sysconfig` folder, which is `dci-pipeline` file.
 - `/etc/bash_completion.d` contains a `dci-queue` file related to this tool, which comes from `dciqueue/dci-queue.bash_completion` file.
 - `/usr/share/dci-pipeline` contains the following scripts from `tools` folder in this repo: `alert`, `common`, `dci-pipeline-helper`, `extract-dependencies`, `get-config-entry`, `loop_until_failure`, `loop_until_success`, `send_status`, `send_comment`, `test-runner` and `yaml2json`. If `podman` flavour is selected, then `<script>-podman` scripts are placed here too.
-- `/usr/bin` folder holds scripts such as `dci-pipeline`, `dci-auto-launch`, `dci-pipeline-schedule`, `dci-pipeline-check`, `dci-queue`, `dci-agent-ctl`, `dci-rebuild-pipeline`, `dci-settings2pipeline`, `dci-diff-pipeline` and `dci-install-git-hooks`. If `podman` flavour is selected, then `<script>-podman` scripts are placed here too. Note that some of these scripts come from `tools` folder, and others are generated from folders like `dciagent`, `dcipipeline` or `dciqueue`, and their podman flavours are located in `container` folder.
+- `/usr/bin` folder holds scripts such as `dci-pipeline`, `dci-auto-launch`, `dci-pipeline-schedule`, `dci-pipeline-check`, `dci-queue`, `dci-agent-ctl`, `dci-rebuild-pipeline`, `dci-settings2pipeline`, `dci-diff-pipeline`, `dci-install-git-hooks` and `dci-install-github-stream-service`. If `podman` flavour is selected, then `<script>-podman` scripts are placed here too. Note that some of these scripts come from `tools` folder, and others are generated from folders like `dciagent`, `dcipipeline` or `dciqueue`, and their podman flavours are located in `container` folder.
 
 Also, have in mind that:
 
 - `dci-pipeline` user (with sudo permissions) and group are created. There's also a group for `dci-queue`.
-- Files under `systemd` folder in this repo will be used to create the corresponding system service for `dci-pipeline`.
+- Files under `systemd` folder in this repo will be used to create the corresponding system service for `dci-pipeline`. The `systemd/dci-github-stream@.service` template is a systemd *user* unit: it is installed in `/usr/lib/systemd/user` and started by each user, never by the system manager. The `dci-install-github-stream-service` command manages the per-user instances.
 
 ## dci-pipeline command
 
@@ -788,13 +788,101 @@ selectors that need them never match. Authorization is assumed to succeed.
 The pending status is not posted (nothing was launched), it is only
 reported as an intended action in the results.
 
+Use `--check-config` to load and validate the configuration file without
+reading the stream: the command exits 0 on success, or prints the error
+on the standard error and exits 1. It needs no GitHub token, makes no
+network access and runs no hint command, so it is safe to call from an
+installer or from a CI check.
+
+Every handled event is summarised by one stable decision line per
+selected rule, logged at INFO level:
+
+```text
+decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=0
+```
+
+`rule` is the zero-based position of the rule in its repository block,
+`effect` is `run`, `comment` or `ignore` (`none` when no rule matched),
+and `rc` is the exit code of the command of a run rule (`-` when no
+command ran). A rule with `continue: true` followed by another matching
+rule produces one line per rule.
+
 A complete commented example is available in
 `examples/github-stream.yml.example`, together with two real life
 configurations in `examples/github-stream-bos2.yml.example` and
 `examples/github-stream-vcp.yml.example`. The examples are shipped with
 a `.yml.example` suffix because they are `dci-github-stream`
 configurations, not `dci-pipeline` job definitions: `dci-pipeline-lint`
-must not validate them as pipelines.
+must not validate them as pipelines. The environment file expected by
+the user unit is illustrated by `examples/github-stream.env.example`.
+
+### Run as a service
+
+`dci-pipeline` ships the systemd user unit template
+`/usr/lib/systemd/user/dci-github-stream@.service` and the
+`dci-install-github-stream-service` installer. An instance is identified
+by a name, `github` by default, and uses two per-user data files:
+
+- `~/.config/dci-pipeline/<instance>-stream.yml`: the rules, written by
+  hand, as described in this section.
+- `~/.config/dci-pipeline/<instance>-stream`: the transport environment
+  file, written by the installer. It only carries
+  `DCI_GITHUB_STREAM_SOURCE`, the command producing the stream (for
+  example `mosquitto_sub -h mqtt.example.com -t github/webhooks`).
+  The GitHub token never goes in this file: `dci-github-stream` reads
+  `GITHUB_TOKEN` from its environment or from the `GITHUB_TOKEN=` line of
+  `~/.config/dci-pipeline/config`.
+
+Install an instance, look at its state and remove it:
+
+```ShellSession
+$ dci-install-github-stream-service install --source 'mosquitto_sub -h mqtt.example.com -t github/webhooks'
+$ dci-install-github-stream-service status
+$ dci-install-github-stream-service uninstall
+```
+
+`install` validates the rules with `dci-github-stream --check-config`
+before writing anything or calling systemd, refuses to run when the unit
+template is missing (that is, when the installed `dci-pipeline` is older
+than 0.18.0), writes the environment file byte for byte with mode 0600
+(nothing is rewritten when the transport did not change), reloads the
+user manager, enables the unit and starts it only when it is not already
+running. It never uses `sudo` and never restarts a running unit unless
+`--restart` is given.
+
+A user service stops at logout unless its user has linger enabled. Pass
+`--linger` to `install` to try enabling it; when linger stays disabled
+the installer exits non-zero after printing the status and the exact
+command to run:
+
+```ShellSession
+$ sudo loginctl enable-linger <user>
+```
+
+Without linger the service does not survive a logout nor a reboot.
+
+`systemctl --user enable` only creates the symlink
+`~/.config/systemd/user/default.target.wants/dci-github-stream@<instance>.service`
+to the template shipped by the package: no unit file is copied, so
+upgrading the package upgrades the unit of every instance. `status
+--json` prints exactly one JSON object (unit state, enablement, linger,
+rules and environment file paths, transport, last journal line) and exits
+non-zero when the unit is not active or linger is off. `uninstall`
+disables and stops the unit but keeps both data files.
+
+The journal carries the decision line of every handled event:
+
+```ShellSession
+$ journalctl --user -u dci-github-stream@github -f
+decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=0
+```
+
+To roll back to a hand written loop, disable the unit (or run
+`dci-install-github-stream-service uninstall`) and pipe the stream
+yourself: `dci-github-stream --config
+~/.config/dci-pipeline/github-stream.yml` accepts the same rules file, so
+the legacy `github-stream` launcher of a site configuration keeps working
+unchanged.
 
 ### Configuration file
 
@@ -1738,3 +1826,30 @@ verifies the gitleaks signature on every pull request:
   the actual commit tree hash.
 - Warns if the signature is older than 7 days.
 - Runs a full gitleaks scan on the PR diff as a safety net.
+
+### dci-install-github-stream-service
+
+`dci-install-github-stream-service` installs `dci-github-stream` as a
+systemd user service and manages its per-user data files. See
+[Run as a service](#run-as-a-service) for what the unit reads and how
+linger affects it.
+
+Usage:
+
+```ShellSession
+$ dci-install-github-stream-service [--instance NAME] install [--source CMD] [--rules FILE] [--linger] [--restart]
+$ dci-install-github-stream-service [--instance NAME] status [--json]
+$ dci-install-github-stream-service [--instance NAME] uninstall
+```
+
+The instance name defaults to `github`. It selects the unit instance
+(`dci-github-stream@<instance>.service`) and the two data files
+`~/.config/dci-pipeline/<instance>-stream.yml` (rules) and
+`~/.config/dci-pipeline/<instance>-stream` (transport environment file).
+`--rules` points `install` at another rules file.
+
+The installer only works on the current user: it calls `systemctl --user`
+and `loginctl`, never `sudo`, and it writes nothing outside the home
+directory. It never copies a unit file: `systemctl --user enable` creates
+the `default.target.wants` symlink to the template shipped by the
+package.

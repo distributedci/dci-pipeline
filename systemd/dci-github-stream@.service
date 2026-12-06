@@ -1,0 +1,38 @@
+#
+# Copyright (C) 2026 Red Hat, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+[Unit]
+Description=DCI GitHub stream (%i)
+Documentation=https://github.com/distributedci/dci-pipeline
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+SyslogIdentifier=dci-github-stream-%i
+EnvironmentFile=%h/.config/dci-pipeline/%i-stream
+# The transport command is the only thing the environment file provides.
+# It is expanded by the shell on purpose so that a command line with
+# arguments and pipes works unchanged. $$ keeps the expansion to bash.
+# Exit status 78 is reported by systemd as a configuration error and is
+# excluded from the restart policy, so a missing transport is a loud
+# failed unit instead of a silent active one.
+ExecStart=/bin/bash -c 'test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; $${DCI_GITHUB_STREAM_SOURCE} | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml'
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+
+[Install]
+WantedBy=default.target

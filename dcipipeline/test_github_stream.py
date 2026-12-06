@@ -1848,10 +1848,11 @@ def test_engine_apply_dry_run_does_not_post_the_pending_status(tmp_path):
     results = engine.process(make_event(comment_payload(body="/dci-rerun")))
     assert client.calls == []
     assert results == [
-        {"rule": "dci-rerun", "action": "run"},
-        {"rule": "dci-rerun", "action": "command", "rc": 0},
+        {"rule": "dci-rerun", "index": 0, "action": "run"},
+        {"rule": "dci-rerun", "index": 0, "action": "command", "rc": 0},
         {
             "rule": "dci-rerun",
+            "index": 0,
             "action": "status",
             "state": "pending",
             "dry_run": True,
@@ -1973,6 +1974,178 @@ def test_documentation_uses_the_per_user_default_config_path():
     doc = github_stream.__doc__ or ""
     assert "~/.config/dci-pipeline/github-stream.yml" in doc
     assert "GITHUB_STREAM_CONF" in doc
+
+
+#
+# --check-config
+#
+
+
+def test_check_config_accepts_a_valid_file(tmp_path, capsys, caplog):
+    caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
+    path = write_config(tmp_path, SIMPLE_CONFIG)
+    assert (
+        github_stream.main(
+            ["dci-github-stream", "--config", str(path), "--check-config"]
+        )
+        == 0
+    )
+    assert "configuration is valid (1 repository pattern(s), 1 rule(s))" in caplog.text
+    assert capsys.readouterr().err == ""
+
+
+def test_check_config_reports_an_invalid_file(tmp_path, capsys):
+    path = write_config(tmp_path, "unknown: 1\n")
+    assert (
+        github_stream.main(
+            ["dci-github-stream", "--config", str(path), "--check-config"]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "unknown key 'unknown'" in err
+
+
+def test_check_config_names_the_file_repository_and_rule(tmp_path, capsys):
+    text = (
+        'commands:\n  launch: "true"\nrepos:\n  "dci-labs/grout":\n'
+        "    voting: true\n    rules:\n      - name: broken\n"
+        "        action: run\n"
+    )
+    path = write_config(tmp_path, text)
+    assert (
+        github_stream.main(
+            ["dci-github-stream", "--config", str(path), "--check-config"]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "repository 'dci-labs/grout'" in err
+    assert "rule #0 (broken)" in err
+
+
+def test_check_config_reports_a_missing_file(tmp_path, capsys):
+    path = tmp_path / "missing.yml"
+    assert (
+        github_stream.main(
+            ["dci-github-stream", "--config", str(path), "--check-config"]
+        )
+        == 1
+    )
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "configuration file not found" in err
+
+
+def test_check_config_needs_no_token_no_stdin_and_no_client(tmp_path, monkeypatch):
+    path = write_config(tmp_path, SIMPLE_CONFIG)
+
+    def forbidden(*args, **kwargs):
+        raise AssertionError("check-config must not go further than load_config()")
+
+    class Unreadable:
+        "a standard input that fails when read"
+
+        def __iter__(self):
+            raise AssertionError("check-config must not read the stream")
+
+        def read(self):
+            raise AssertionError("check-config must not read the stream")
+
+    monkeypatch.setattr(github_stream, "GitHubClient", forbidden)
+    monkeypatch.setattr(github_stream, "CommandRunner", forbidden)
+    monkeypatch.setattr(github_stream, "AuthResolver", forbidden)
+    monkeypatch.setattr(github_stream, "process_stream", forbidden)
+    monkeypatch.setattr(github_stream, "list_hints", forbidden)
+    monkeypatch.setattr(github_stream.sys, "stdin", Unreadable())
+    monkeypatch.setattr(github_stream, "load_token", forbidden)
+    assert (
+        github_stream.main(
+            ["dci-github-stream", "--config", str(path), "--check-config"]
+        )
+        == 0
+    )
+
+
+#
+# decision lines
+#
+
+
+DECISION_CONFIG = """
+commands:
+  launch: "true"
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: first
+        match_pr_body: '^Test'
+        action: run
+        command: launch
+        continue: true
+      - name: second
+        match_pr_body: '/help'
+        action: comment
+        comment: "hello"
+"""
+
+
+def decision_lines(caplog):
+    "return the decision lines logged so far"
+    return [
+        record.getMessage()
+        for record in caplog.records
+        if record.getMessage().startswith("decision: ")
+    ]
+
+
+def test_decision_line_per_selected_rule(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
+    path = write_config(tmp_path, DECISION_CONFIG)
+    github_stream.process_stream(
+        [json.dumps(pr_payload(body="TestLab: ocp\n/help"))],
+        str(path),
+        FakeClient(),
+        FakeRunner(),
+        FakeAuth(),
+    )
+    assert decision_lines(caplog) == [
+        "decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=0",
+        "decision: repo=dci-labs/grout action=opened rule=1 effect=comment rc=-",
+    ]
+
+
+def test_decision_line_reports_effect_none_without_a_match(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
+    path = write_config(tmp_path, DECISION_CONFIG)
+    github_stream.process_stream(
+        [json.dumps(pr_payload(body="nothing to see"))],
+        str(path),
+        FakeClient(),
+        FakeRunner(),
+        FakeAuth(),
+    )
+    assert decision_lines(caplog) == [
+        "decision: repo=dci-labs/grout action=opened rule=- effect=none rc=-"
+    ]
+
+
+def test_decision_line_reports_the_command_exit_code(tmp_path, caplog):
+    caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
+    path = write_config(tmp_path, DECISION_CONFIG)
+    github_stream.process_stream(
+        [json.dumps(pr_payload(body="TestLab: ocp"))],
+        str(path),
+        FakeClient(),
+        FakeRunner([github_stream.CommandResult(rc=7)]),
+        FakeAuth(),
+    )
+    assert decision_lines(caplog)[0] == (
+        "decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=7"
+    )
 
 
 # test_github_stream.py ends here

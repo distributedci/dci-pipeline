@@ -1,0 +1,582 @@
+#!/usr/bin/env python3
+#
+# Copyright (C) 2026 Red Hat, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+"""dci-install-github-stream-service - run dci-github-stream as a user service.
+
+The installer manages one named instance of the dci-github-stream user
+service. An instance is identified by its name ("github" by default) and
+owns two per-user data files:
+
+  ~/.config/dci-pipeline/<instance>-stream      transport environment file
+  ~/.config/dci-pipeline/<instance>-stream.yml  rules of the instance
+
+The environment file only carries DCI_GITHUB_STREAM_SOURCE, the command
+producing the stream of GitHub events (typically mosquitto_sub). The
+GitHub token stays in ~/.config/dci-pipeline/config where
+dci-github-stream reads it, and never goes to the environment file.
+
+The installer works on the current user only: it calls systemctl --user
+and loginctl, never sudo, and never copies a unit file around.
+`systemctl --user enable` only creates the symlink
+
+  ~/.config/systemd/user/default.target.wants/dci-github-stream@<instance>.service
+
+pointing to the template unit shipped by the dci-pipeline package
+(/usr/lib/systemd/user/dci-github-stream@.service), so upgrading the
+package upgrades the unit of every instance.
+
+Sub-commands:
+
+  install    validate the rules, write the environment file and enable
+             and start the unit (opt-in --linger, opt-in --restart)
+  status     report the state of the instance (--json for one object)
+  uninstall  disable and stop the unit, keeping the two data files
+
+The rules are validated with `dci-github-stream --check-config` before
+anything is written or any systemd command is run.
+"""
+
+import argparse
+import getpass
+import json
+import os
+import re
+import shlex
+import shutil
+import subprocess
+import sys
+from pathlib import Path
+
+PROG = "dci-install-github-stream-service"
+DEFAULT_INSTANCE = "github"
+ENV_VAR = "DCI_GITHUB_STREAM_SOURCE"
+UNIT_TEMPLATE = "dci-github-stream@.service"
+UNIT_PREFIX = "dci-github-stream"
+# directory of the unit template to use instead of the installed one,
+# honoured for testing and for running from a source checkout
+UNIT_DIR_ENV = "DCI_GITHUB_STREAM_UNIT_DIR"
+CONFIG_SUBDIR = Path(".config") / "dci-pipeline"
+INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
+# where a package can install a systemd user unit template
+UNIT_DIRS = (
+    "/usr/lib/systemd/user",
+    "/usr/local/lib/systemd/user",
+    "/lib/systemd/user",
+)
+# 78 is the conventional "configuration error" exit status, also used by
+# the unit template for a missing transport command
+EXIT_CONFIG = 78
+
+
+class InstallerError(Exception):
+    "raised when the installer cannot do what was asked"
+
+
+#
+# paths and names
+#
+
+
+def check_instance(value):
+    "validate an instance name and return it"
+    if not INSTANCE_RE.fullmatch(value or ""):
+        raise InstallerError(
+            f"invalid instance name '{value}': "
+            "use letters, digits, '_', '.' or '-' and start with a letter or a digit"
+        )
+    return value
+
+
+def home_dir():
+    "return the home directory of the current user"
+    return Path(os.path.expanduser("~"))
+
+
+def config_dir():
+    "return the per-user configuration directory"
+    return home_dir() / CONFIG_SUBDIR
+
+
+def env_file(instance):
+    "return the transport environment file of an instance"
+    return config_dir() / f"{instance}-stream"
+
+
+def rules_file(instance):
+    "return the rules file of an instance"
+    return config_dir() / f"{instance}-stream.yml"
+
+
+def unit_name(instance):
+    "return the systemd user unit name of an instance"
+    return f"{UNIT_PREFIX}@{instance}.service"
+
+
+def unit_template_dirs():
+    "return the directories searched for the unit template"
+    override = os.environ.get(UNIT_DIR_ENV)
+    if override:
+        return [Path(override)]
+    directories = [Path(directory) for directory in UNIT_DIRS]
+    # a source checkout ships the template next to this module
+    source = Path(__file__).resolve().parent.parent / "systemd"
+    if source not in directories:
+        directories.append(source)
+    return directories
+
+
+def find_unit_template():
+    "return the template unit path or None when it is not installed"
+    for directory in unit_template_dirs():
+        candidate = directory / UNIT_TEMPLATE
+        if candidate.is_file():
+            return candidate
+    return None
+
+
+def current_user():
+    "return the name of the current user"
+    return getpass.getuser()
+
+
+#
+# command helpers
+#
+
+
+def run(command, input_text=None):
+    "run a command without raising, and report a missing command as rc 127"
+    try:
+        return subprocess.run(
+            command,
+            input=input_text,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(
+            command, 127, "", f"{command[0]}: command not found\n"
+        )
+
+
+def systemctl(*args):
+    "run systemctl for the user manager"
+    return run(["systemctl", "--user", *args])
+
+
+def loginctl(*args):
+    "run loginctl"
+    return run(["loginctl", *args])
+
+
+def linger_enabled(user=None):
+    "return True or False, or None when loginctl cannot tell"
+    user = user or current_user()
+    result = loginctl("show-user", user, "--property=Linger", "--value")
+    if result.returncode != 0:
+        return None
+    return result.stdout.strip().lower() == "yes"
+
+
+def read_source(path):
+    "return the transport command recorded in an environment file"
+    if not path.is_file():
+        return ""
+    try:
+        lines = path.read_text(encoding="utf-8").splitlines()
+    except OSError:
+        return ""
+    for line in lines:
+        line = line.strip()
+        if not line or line.startswith("#") or "=" not in line:
+            continue
+        key, _, value = line.partition("=")
+        if key.strip() != ENV_VAR:
+            continue
+        try:
+            return " ".join(shlex.split(value))
+        except ValueError:
+            return value.strip()
+    return ""
+
+
+def env_content(source):
+    "return the exact content of the environment file for a transport"
+    return f"{ENV_VAR}={shlex.quote(source.strip())}\n"
+
+
+def read_env_content(path):
+    "return the current content of a file, or None when it does not exist"
+    try:
+        return path.read_text(encoding="utf-8")
+    except FileNotFoundError:
+        return None
+
+
+def write_env_file(path, content):
+    """write the environment file, 0600, only when its content changes.
+
+    Return True when the file was written. The file is created next to
+    its final name and renamed, so a failure never leaves a truncated
+    environment file behind. Nothing outside the home directory is ever
+    written.
+    """
+    home = home_dir().resolve()
+    target = path.parent.resolve()
+    if home != target and home not in target.parents:
+        raise InstallerError(f"refusing to write outside {home}: {path}")
+    if read_env_content(path) == content:
+        return False
+    path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+    temporary = path.with_name(path.name + ".tmp")
+    descriptor = os.open(temporary, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    try:
+        os.write(descriptor, content.encode("utf-8"))
+    finally:
+        os.close(descriptor)
+    os.chmod(temporary, 0o600)
+    os.replace(temporary, path)
+    return True
+
+
+#
+# status
+#
+
+
+def service_state(instance):
+    "return the systemctl state of the unit of an instance"
+    unit = unit_name(instance)
+    active = systemctl("is-active", unit)
+    enabled = systemctl("is-enabled", unit)
+    return {
+        "unit": unit,
+        "active": active.returncode == 0,
+        "state": active.stdout.strip() or "unknown",
+        "enabled": enabled.returncode == 0,
+        "enablement": enabled.stdout.strip() or "unknown",
+    }
+
+
+def last_log_line(instance):
+    "return the last journal line of the unit of an instance"
+    result = run(
+        [
+            "journalctl",
+            "--user",
+            "-u",
+            unit_name(instance),
+            "-n",
+            "1",
+            "--no-pager",
+            "-o",
+            "cat",
+        ]
+    )
+    lines = result.stdout.strip().splitlines()
+    return lines[-1] if result.returncode == 0 and lines else ""
+
+
+def collect_status(instance):
+    "return the status of an instance as a dictionary"
+    user = current_user()
+    env = env_file(instance)
+    rules = rules_file(instance)
+    status = service_state(instance)
+    status.update(
+        {
+            "instance": instance,
+            "user": user,
+            "linger": linger_enabled(user),
+            "template": str(find_unit_template() or ""),
+            "rules": str(rules),
+            "rules_exists": rules.is_file(),
+            "env_file": str(env),
+            "env_file_exists": env.is_file(),
+            "source": read_source(env),
+            "last_log": last_log_line(instance),
+        }
+    )
+    return status
+
+
+def status_is_healthy(status):
+    "return True when the unit runs and linger is enabled"
+    return bool(status["active"]) and status["linger"] is True
+
+
+def print_status(status, as_json=False):
+    "report the status of an instance"
+    if as_json:
+        print(json.dumps(status, sort_keys=True))
+        return
+    print(f"instance:       {status['instance']}")
+    print(f"unit:           {status['unit']}")
+    print(f"state:          {status['state']}")
+    print(f"enabled:        {status['enablement']}")
+    linger = status["linger"]
+    print(
+        f"linger:         {'yes' if linger is True else 'no' if not linger else 'unknown'}"
+    )
+    print(
+        f"rules:          {status['rules']} ({'found' if status['rules_exists'] else 'missing'})"
+    )
+    print(
+        f"env file:       {status['env_file']} "
+        f"({'found' if status['env_file_exists'] else 'missing'})"
+    )
+    print(f"transport:      {status['source'] or '(not set)'}")
+    print(f"last log line:  {status['last_log'] or '(none)'}")
+
+
+def linger_advice(user):
+    "return the exact command enabling the linger of a user"
+    return f"sudo loginctl enable-linger {user}"
+
+
+def print_linger_error(user):
+    "explain how to enable linger and what happens without it"
+    print(
+        f"linger check:   disabled for {user}: the user service stops at logout "
+        "and does not survive a reboot.",
+        file=sys.stderr,
+    )
+    print(f"enable it with: {linger_advice(user)}", file=sys.stderr)
+    print(
+        "then run this installer again: the unit is already enabled but it "
+        "will not be started at boot until linger is on.",
+        file=sys.stderr,
+    )
+
+
+#
+# sub-commands
+#
+
+
+def command_check_rules(rules):
+    "validate the rules with dci-github-stream --check-config"
+    checker = shutil.which("dci-github-stream")
+    if checker is None:
+        raise InstallerError(
+            "dci-github-stream not found in PATH: install dci-pipeline >= 0.18.0"
+        )
+    result = run([checker, "--check-config", "--config", str(rules)])
+    if result.returncode != 0:
+        sys.stderr.write(result.stderr)
+        raise InstallerError(
+            f"{rules}: the configuration is invalid, nothing was installed"
+        )
+
+
+def command_install(args):
+    "install, enable and start the user service of an instance"
+    instance = args.instance
+    rules = Path(os.path.expanduser(args.rules)) if args.rules else rules_file(instance)
+    if not rules.is_file():
+        raise InstallerError(
+            f"{rules}: rules file not found: write the configuration of the "
+            "instance there first"
+        )
+    template = find_unit_template()
+    if template is None:
+        searched = ", ".join(str(path) for path in unit_template_dirs())
+        raise InstallerError(
+            f"{UNIT_TEMPLATE} not found (looked in {searched}): "
+            "install dci-pipeline >= 0.18.0"
+        )
+    # nothing is written and no systemd command is run before the rules
+    # are known to be valid
+    command_check_rules(rules)
+
+    env = env_file(instance)
+    source = (args.source or read_source(env)).strip()
+    if not source:
+        raise InstallerError(
+            f"no transport command: pass --source 'mosquitto_sub ...' or set "
+            f"{ENV_VAR} in {env}"
+        )
+    written = write_env_file(env, env_content(source))
+    print(f"env file:       {env} ({'written' if written else 'unchanged'})")
+
+    reload_result = systemctl("daemon-reload")
+    if reload_result.returncode != 0:
+        raise InstallerError(
+            "systemctl --user daemon-reload failed: "
+            f"{reload_result.stderr.strip() or 'unknown error'}"
+        )
+    unit = unit_name(instance)
+    enable_result = systemctl("enable", unit)
+    if enable_result.returncode != 0:
+        raise InstallerError(
+            f"systemctl --user enable {unit} failed: "
+            f"{enable_result.stderr.strip() or 'unknown error'}"
+        )
+    print(f"unit:           {unit} enabled")
+
+    state = service_state(instance)
+    if args.restart and state["active"]:
+        verb = "restart"
+        action = "restarted"
+    elif not state["active"]:
+        verb = "start"
+        action = "started"
+    else:
+        verb = None
+        action = "left running"
+    if verb is not None:
+        started = systemctl(verb, unit)
+        if started.returncode != 0:
+            raise InstallerError(
+                f"systemctl --user {verb} {unit} failed: "
+                f"{started.stderr.strip() or 'unknown error'}"
+            )
+    print(f"service:        {unit} {action}")
+
+    user = current_user()
+    linger = linger_enabled(user)
+    if linger is not True and args.linger:
+        loginctl("enable-linger", user)
+        linger = linger_enabled(user)
+    if linger is not True:
+        print_status(collect_status(instance))
+        print_linger_error(user)
+        return 1
+    print(f"linger:         enabled for {user}")
+    return 0
+
+
+def command_status(args):
+    "report the status of an instance"
+    status = collect_status(args.instance)
+    print_status(status, as_json=args.json)
+    return 0 if status_is_healthy(status) else 1
+
+
+def command_uninstall(args):
+    "disable and stop the user service, keeping the data files"
+    instance = args.instance
+    unit = unit_name(instance)
+    result = systemctl("disable", "--now", unit)
+    if result.returncode != 0:
+        print(
+            f"systemctl --user disable --now {unit} failed: "
+            f"{result.stderr.strip() or 'unknown error'}",
+            file=sys.stderr,
+        )
+        return 1
+    print(f"unit:           {unit} disabled and stopped")
+    print(f"kept file:      {rules_file(instance)}")
+    print(f"kept file:      {env_file(instance)}")
+    return 0
+
+
+#
+# command line
+#
+
+
+def build_parser():
+    "return the argument parser of the installer"
+    common = argparse.ArgumentParser(add_help=False)
+    common.add_argument(
+        "--instance",
+        default=argparse.SUPPRESS,
+        help=f"name of the instance (default: {DEFAULT_INSTANCE})",
+    )
+    parser = argparse.ArgumentParser(
+        prog=PROG,
+        description="install dci-github-stream as a systemd user service",
+        epilog=__doc__,
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+        parents=[common],
+    )
+    subparsers = parser.add_subparsers(dest="command", required=True)
+
+    install = subparsers.add_parser(
+        "install",
+        parents=[common],
+        help="write the environment file and enable and start the unit",
+    )
+    install.add_argument(
+        "--source",
+        default=None,
+        help=(
+            f"transport command producing the stream ({ENV_VAR}); "
+            "default: the value already recorded in the environment file"
+        ),
+    )
+    install.add_argument(
+        "--rules",
+        default=None,
+        help="rules file (default: ~/.config/dci-pipeline/<instance>-stream.yml)",
+    )
+    install.add_argument(
+        "--linger",
+        action="store_true",
+        help="enable linger for the current user when it is disabled",
+    )
+    install.add_argument(
+        "--restart",
+        action="store_true",
+        help="restart the unit when it is already running (default: leave it alone)",
+    )
+    install.set_defaults(func=command_install)
+
+    status = subparsers.add_parser(
+        "status",
+        parents=[common],
+        help="report the state of the instance",
+    )
+    status.add_argument(
+        "--json",
+        action="store_true",
+        help="print exactly one JSON object",
+    )
+    status.set_defaults(func=command_status)
+
+    uninstall = subparsers.add_parser(
+        "uninstall",
+        parents=[common],
+        help="disable and stop the unit, keeping the two data files",
+    )
+    uninstall.set_defaults(func=command_uninstall)
+    return parser
+
+
+def main(argv=None):
+    "main entry point"
+    if argv is None:
+        argv = sys.argv
+    parser = build_parser()
+    args = parser.parse_args(argv[1:])
+    try:
+        args.instance = check_instance(getattr(args, "instance", DEFAULT_INSTANCE))
+    except InstallerError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 2
+    try:
+        return args.func(args)
+    except InstallerError as exc:
+        print(f"{PROG}: {exc}", file=sys.stderr)
+        return 1
+
+
+if __name__ == "__main__":
+    sys.exit(main())
+
+# github_stream_service.py ends here

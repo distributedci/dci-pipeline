@@ -45,6 +45,23 @@ Example:
 
 Use --dry-run to print the GitHub API calls, the commands and the test
 hint discovery the tool would perform instead of executing them.
+
+Use --check-config to only load and validate the configuration file: the
+command then returns 0 on success, or 1 after printing the error on the
+standard error. It needs no token, makes no network access and runs no
+hint command, so it is safe to call before installing or restarting a
+service.
+
+Every event handled by the tool is summarised by one stable decision line
+per selected rule:
+
+  decision: repo=<repo> action=<action> rule=<index> effect=<effect> rc=<rc>
+
+with <index> the zero-based position of the rule in its repository block,
+<effect> one of run, comment or ignore, and <rc> the exit code of the
+command of a run rule (- when no command was executed). A rule using
+continue: true can be followed by another rule, hence several lines for
+the same event. effect=none is reported when no rule matched.
 """
 
 import argparse
@@ -100,6 +117,9 @@ ACTION_RUN = "run"
 ACTION_COMMENT = "comment"
 ACTION_IGNORE = "ignore"
 ACTIONS = (ACTION_RUN, ACTION_COMMENT, ACTION_IGNORE)
+
+# effect reported by the decision line of an event no rule selected
+EFFECT_NONE = "none"
 
 STDIN_NONE = "none"
 STDIN_PR_BODY = "pr_body"
@@ -1242,7 +1262,7 @@ class Engine:
 
     def apply(self, rule, repo, event):
         "apply the action of a rule"
-        results = [{"rule": rule.name, "action": rule.action}]
+        results = [{"rule": rule.name, "index": rule.index, "action": rule.action}]
         if rule.action == ACTION_IGNORE:
             LOG.debug("%s: nothing to do", rule.name)
             return results
@@ -1284,7 +1304,14 @@ class Engine:
                 rule.name,
                 result.rc,
             )
-        results.append({"rule": rule.name, "action": "command", "rc": result.rc})
+        results.append(
+            {
+                "rule": rule.name,
+                "index": rule.index,
+                "action": "command",
+                "rc": result.rc,
+            }
+        )
         description = self.pending_description(rule, repo, event)
         emitted_success = self.replay(
             rule,
@@ -1301,6 +1328,7 @@ class Engine:
                 results.append(
                     {
                         "rule": rule.name,
+                        "index": rule.index,
                         "action": "status",
                         "state": STATE_PENDING,
                         "dry_run": True,
@@ -1311,7 +1339,12 @@ class Engine:
                     event.get("pulls_url") or "", STATE_PENDING, description
                 )
                 results.append(
-                    {"rule": rule.name, "action": "status", "state": STATE_PENDING}
+                    {
+                        "rule": rule.name,
+                        "index": rule.index,
+                        "action": "status",
+                        "state": STATE_PENDING,
+                    }
                 )
         return results
 
@@ -1384,6 +1417,44 @@ class Engine:
 #
 
 
+def log_decision(event, results):
+    """log one stable decision line per selected rule.
+
+    A rule with continue: true can be followed by another matching rule,
+    so an event may produce several lines. An event no rule selected is
+    reported once with effect=none.
+    """
+    repo = event.get("repo") or "-"
+    action = event.get("action") or "-"
+    if not results:
+        LOG.info(
+            "decision: repo=%s action=%s rule=- effect=%s rc=-",
+            repo,
+            action,
+            EFFECT_NONE,
+        )
+        return
+    grouped = {}
+    for item in results:
+        grouped.setdefault(item.get("index"), []).append(item)
+    for index, items in grouped.items():
+        effect = EFFECT_NONE
+        rc = "-"
+        for item in items:
+            if item.get("action") in ACTIONS:
+                effect = item["action"]
+            elif item.get("action") == "command":
+                rc = item.get("rc", "-")
+        LOG.info(
+            "decision: repo=%s action=%s rule=%s effect=%s rc=%s",
+            repo,
+            action,
+            "-" if index is None else index,
+            effect,
+            rc,
+        )
+
+
 def process_stream(lines, config_path, client, runner, auth):
     "process a stream of events, never raising for a single event"
     for line_number, line in enumerate(lines, 1):
@@ -1417,14 +1488,32 @@ def process_stream(lines, config_path, client, runner, auth):
             LOG.exception("error while processing an event: %s", exc)
             continue
         if results:
-            LOG.info(
-                "%s#%s: %s",
-                event.get("repo"),
-                event.get("number"),
-                ", ".join(item.get("action", "") for item in results),
-            )
+            log_decision(event, results)
         else:
             LOG.debug("%s#%s: no rule selected", event.get("repo"), event.get("number"))
+            log_decision(event, results)
+
+
+def check_config(path):
+    """load and validate the configuration file, return a process exit code.
+
+    No token, no network access and no hint command are needed: the file
+    is only parsed and validated, and the error is printed on the
+    standard error when it is not valid.
+    """
+    try:
+        config = load_config(path)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return 1
+    rules = sum(len(repo.rules) for repo in config.repos)
+    LOG.info(
+        "%s: configuration is valid (%d repository pattern(s), %d rule(s))",
+        config.path,
+        len(config.repos),
+        rules,
+    )
+    return 0
 
 
 def main(argv=None):
@@ -1460,6 +1549,14 @@ def main(argv=None):
         ),
     )
     parser.add_argument(
+        "--check-config",
+        action="store_true",
+        help=(
+            "only load and validate the configuration file, then exit: "
+            "0 when it is valid, 1 otherwise (no token, no network, no command)"
+        ),
+    )
+    parser.add_argument(
         "infile",
         nargs="?",
         type=argparse.FileType("r"),
@@ -1472,6 +1569,8 @@ def main(argv=None):
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
     )
+    if args.check_config:
+        return check_config(args.config)
     client = GitHubClient(dry_run=args.dry_run)
     process_stream(
         args.infile,
