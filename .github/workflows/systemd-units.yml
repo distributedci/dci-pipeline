@@ -56,12 +56,18 @@ jobs:
     steps:
       - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
 
-      - name: Install rpm-build
-        run: dnf install -y rpm-build systemd-rpm-macros
+      - name: Install rpm-build and the spec macros
+        run: dnf install -y rpm-build systemd-rpm-macros python3-devel
 
       - name: Verify the spec expands and ships the new files
         run: |
-          rpmspec -P dci-pipeline.spec > /tmp/spec.txt
+          if ! rpmspec -P dci-pipeline.spec > /tmp/spec.txt 2>/tmp/spec.err; then
+            echo "::error::rpmspec -P dci-pipeline.spec failed"
+            while IFS= read -r line; do
+              echo "::error::rpmspec: $line"
+            done < /tmp/spec.err
+            exit 1
+          fi
           # Query the source package version; fall back to querying every
           # (sub)package and keeping the unique versions when the rpmspec
           # version does not support --srpm.
