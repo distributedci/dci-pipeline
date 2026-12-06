@@ -47,7 +47,7 @@ Requires:       cronie
 %description -n dci-queue
 Queue management for dci-pipeline
 
-%prep -a -v
+%prep
 %autosetup -n %{name}-%{version}
 
 %build
