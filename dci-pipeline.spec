@@ -8,6 +8,10 @@ URL:            https://github.com/redhat-cip/%{name}
 Source0:        %{name}-%{version}.tar.gz
 BuildArch:      noarch
 
+# directory of the systemd user unit templates, not provided by older
+# rpm macro sets
+%{!?_userunitdir:%global _userunitdir %{_prefix}/lib/systemd/user}
+
 Requires:       jq
 Requires:       dci-queue = %{version}-%{release}
 
@@ -54,6 +58,7 @@ Queue management for dci-pipeline
 
 install -p -D -m 644 systemd/%{name}.service %{buildroot}%{_unitdir}/%{name}.service
 install -p -D -m 644 systemd/%{name}.timer %{buildroot}%{_unitdir}/%{name}.timer
+install -p -D -m 644 systemd/dci-github-stream@.service %{buildroot}%{_userunitdir}/dci-github-stream@.service
 install -p -D -m 644 sysconfig/%{name} %{buildroot}%{_sysconfdir}/sysconfig/%{name}
 install -d -m 755 %{buildroot}%{_sysconfdir}/%{name}
 install -d -m 755 %{buildroot}%{_sysconfdir}/bash_completion.d
@@ -69,6 +74,7 @@ for hook in commit-msg post-rewrite pre-commit; do
     install -m 754 hooks/$hook %{buildroot}%{_datadir}/%{name}/hooks/$hook
 done
 install -m 755 tools/dci-install-git-hooks %{buildroot}%{_bindir}/dci-install-git-hooks
+install -m 755 tools/dci-install-github-stream-service %{buildroot}%{_bindir}/dci-install-github-stream-service
 install -m 755 tools/dci-pipeline-schedule %{buildroot}%{_bindir}/dci-pipeline-schedule
 install -m 755 tools/dci-pipeline-schedule %{buildroot}%{_bindir}/dci-pipeline-schedule-podman
 install -m 755 tools/dci-pipeline-check %{buildroot}%{_bindir}/dci-pipeline-check
@@ -128,6 +134,7 @@ exit 0
 %config(noreplace) %{_sysconfdir}/bash_completion.d/dci-queue
 %{_unitdir}/dci-pipeline.service
 %{_unitdir}/dci-pipeline.timer
+%{_userunitdir}/dci-github-stream@.service
 %{_sysconfdir}/sudoers.d/%{name}
 %{_datadir}/%{name}/alert
 %{_datadir}/%{name}/common
@@ -141,6 +148,7 @@ exit 0
 %{_datadir}/%{name}/test-runner
 %{_datadir}/%{name}/yaml2json
 %{_bindir}/dci-install-git-hooks
+%{_bindir}/dci-install-github-stream-service
 %{_bindir}/dci-pipeline-lint
 %{_datadir}/%{name}/hooks/
 
@@ -155,6 +163,11 @@ exit 0
 %changelog
 * Mon Dec 07 2026 Coding Agent <dcibot@redhat.com> 0.18.0-1
 - dci-queue: add a --json output to the list command
+
+* Sun Dec 06 2026 Coding Agent <dcibot@redhat.com> 0.18.0-1
+- ship a systemd user unit template and an installer for dci-github-stream
+- dci-github-stream: add --check-config and one decision log line per selected rule
+
 * Sun Dec 06 2026 Coding Agent <dcibot@redhat.com> 0.17.0-1
 - dci-queue: include the pool specification in booking and export bare pool names
 - dci-auto-launch: accept a pool specification in a Test hint
