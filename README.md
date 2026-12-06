@@ -710,6 +710,27 @@ $ dci-pipeline-check <change URL> -p pool ocp-vanilla
 $ dci-queue schedule wrkld -- env QUEUE_TOKEN=@RESOURCE dci-pipeline-check <change URL> -p cluster /path/to/kubeconfig workload
 ```
 
+A hint can carry a pool specification using the `Test<name>+<attr>=<value>:`
+syntax:
+
+```Text
+TestLab+installed=true: ocp-vanilla
+```
+
+The specification is appended to the pool given by the `-p` option of the
+section command, so the example above runs:
+
+```ShellSession
+$ dci-pipeline-check <change URL> -p pool+installed=true ocp-vanilla
+```
+
+Two hints for the same section with different specifications both
+launch a job. The section command must have a `-p <pool>` option to carry
+the specification, otherwise the hint is skipped with a warning on
+standard error. Only the booking receives the specification:
+`dci-queue run` still takes a bare pool name, and the `DCI_QUEUE` and
+`DCI_QUEUE_RES` variables keep the bare pool name.
+
 ### no-check and force-check
 
 You can also specify a `Test-Hint:` field in the description of your
@@ -946,7 +967,7 @@ expressions are expanded with the values of the event:
 | `@base_ref` | base branch of the pull request |
 | `@head_ref` | head branch of the pull request |
 | `@sha` | head commit of the pull request |
-| `@hints` | handled test hint names, joined with `\|` |
+| `@hints` | handled test hint names, joined with `\|` and optionally followed by a `+<attr>=<value>` specification |
 
 `@QUEUE` and `@RESOURCE` are left untouched for `dci-queue` and
 `dci-pipeline-check`.
@@ -1466,7 +1487,7 @@ A pool argument can carry requirements to choose which resource of the pool
 to book. The grammar is a pool name followed by `+` and one or more
 `name=value` assignments separated by commas:
 
-```
+```text
 <pool>+<name>=<value>[,<name>=<value>...]
 ```
 
@@ -1540,6 +1561,13 @@ first available resource is booked, and jobs scheduled before this feature
 keep their recorded pool name. Requirement-aware duplicate detection means
 that the same command scheduled with two different requirements creates two
 distinct jobs.
+
+The `run` command takes a bare pool name only: the requirement is data on the
+scheduled job, not a `run` argument, and `run` refuses a specification
+instead of looking for a pool whose name carries one. The exported
+`DCI_QUEUE` and `DCI_QUEUE<n>` variables always carry the bare pool name and
+`DCI_QUEUE_RES` / `DCI_QUEUE_RES<n>` the booked resource, so a job's own
+automation always addresses a real pool.
 
 ### Interactions with dci-pipeline-check and dci-pipeline-schedule
 

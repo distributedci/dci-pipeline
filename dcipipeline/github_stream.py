@@ -203,8 +203,12 @@ def render(value, event, hints=()):
 
     The substitution is done in a single pass, so the values of the event
     are never expanded again and a token that is not a known variable is
-    left as is.
+    left as is. The @hints variable renders a group matching one of the
+    hint names, optionally followed by a +<attr>=<value> specification,
+    so that a rule matching Test(@hints): also selects
+    Test<name>+<attr>=<value>:.
     """
+    hints_pattern = "(?:" + "|".join(hints) + r")(?:\+[^:\s]+)?"
     values = {
         "@url": event.get("url") or "",
         "@repo": event.get("repo") or "",
@@ -216,7 +220,7 @@ def render(value, event, hints=()):
         "@base_ref": event.get("base_ref") or "",
         "@head_ref": event.get("head_ref") or "",
         "@sha": event.get("sha") or "",
-        "@hints": "|".join(hints),
+        "@hints": hints_pattern,
     }
     return TEMPLATE_RE.sub(
         lambda match: values.get(match.group(0), match.group(0)), value

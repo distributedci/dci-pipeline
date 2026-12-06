@@ -116,6 +116,10 @@ if [ "$1" = "-p" ]; then
     shift
 fi
 
+# the pool specification (pool+attr=value) is only meaningful for the
+# booking itself: the pool-only sub-commands take the bare pool name
+POOL_NAME="${QUEUE%%+*}"
+
 # get an optional dci-queue resource name with -r
 if [ "$1" = "-r" ]; then
     shift
@@ -166,12 +170,12 @@ esac
 
 if [ -d "$DIR" ]; then
     if  [ -n "$QUEUE" ]; then
-        jobid="$(dci-queue searchdir $QUEUE $DIR)"
+        jobid="$(dci-queue searchdir $POOL_NAME $DIR)"
         if [ -z "$jobid" ]; then
             "$BASEDIR/send_status$SUFFIX" "$DIR" error "ERROR A job is already scheduled or running in $DIR (unable to find job id). Aborting."
             exit 1
         fi
-        "dci-queue" unschedule "$QUEUE" "$jobid"
+        "dci-queue" unschedule "$POOL_NAME" "$jobid"
         if [ -d "$DIR" ]; then
             find "$DIR" -type d -not -perm -u=w -exec chmod u+w {} \;
             rm -rf "$DIR"
@@ -376,7 +380,7 @@ fi
 if [ "$RES" = "@RESOURCE" ]; then
     "$BASEDIR/send_status$SUFFIX" "$DIR" pending "QUEUED"
     $CMD "${OPT[@]}"
-    "dci-queue" list "$QUEUE"
+    "dci-queue" list "$POOL_NAME"
 else
     exec $CMD "${OPT[@]}"
 fi
