@@ -1,0 +1,32 @@
+---
+name: Systemd user units
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+
+jobs:
+  verify:
+    name: Verify the systemd user unit template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Verify the unit parses
+        run: |
+          XDG_RUNTIME_DIR=$(mktemp -d) \
+            systemd-analyze verify --user systemd/dci-github-stream@.service
+
+      - name: Check there is no hardcoded home directory
+        run: |
+          if grep -n '/home' systemd/dci-github-stream@.service; then
+            echo "::error::the unit template must not hardcode a home directory"
+            exit 1
+          fi
+
+      - name: Check the unit is enabled by default.target
+        run: |
+          grep -q '^WantedBy=default.target$' systemd/dci-github-stream@.service
