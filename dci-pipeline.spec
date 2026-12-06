@@ -1,11 +1,3 @@
-%if 0%{?rhel} && 0%{?rhel} < 8
-%global with_python2 1
-%global python_sitelib %{python2_sitelib}
-%else
-%global with_python3 1
-%global python_sitelib %{python3_sitelib}
-%endif
-
 Name:           dci-pipeline
 # to keep in sync with setup.py and Dockerfile
 Version:        0.17.0
@@ -19,18 +11,6 @@ BuildArch:      noarch
 Requires:       jq
 Requires:       dci-queue = %{version}-%{release}
 
-%if 0%{?with_python2}
-BuildRequires:  python2-devel
-BuildRequires:  python2-setuptools
-Requires:       PyYAML
-Requires:       python2-dciclient >= 4.2.0
-Requires:       python2-ansible-runner
-Requires:       python-prettytable
-Requires:       python2-libselinux
-Requires:       python2-virtualenv
-%endif
-
-%if 0%{?with_python3}
 BuildRequires:  python3-devel
 BuildRequires:  python3-setuptools
 Requires:       python3-PyYAML
@@ -38,7 +18,6 @@ Requires:       python3-dciclient >= 4.2.0
 Requires:       python3-ansible-runner
 Requires:       python3-libselinux
 Requires:       python3-virtualenv
-%endif
 
 BuildRequires:  systemd
 %{?systemd_requires}
@@ -68,20 +47,10 @@ Queue management for dci-pipeline
 %autosetup -n %{name}-%{version}
 
 %build
-%if 0%{?with_python2}
-%py2_build
-%endif
-%if 0%{?with_python3}
 %py3_build
-%endif
 
 %install
-%if 0%{?with_python2}
-%py2_install
-%endif
-%if 0%{?with_python3}
 %py3_install
-%endif
 
 install -p -D -m 644 systemd/%{name}.service %{buildroot}%{_unitdir}/%{name}.service
 install -p -D -m 644 systemd/%{name}.timer %{buildroot}%{_unitdir}/%{name}.timer
@@ -143,11 +112,7 @@ exit 0
 %files
 %license LICENSE
 %doc README.md
-%if 0%{?with_python2}
-%{python2_sitelib}/*
-%else
 %{python3_sitelib}/*
-%endif
 %{_bindir}/dci-pipeline
 %{_bindir}/dci-auto-launch
 %{_bindir}/dci-github-stream
