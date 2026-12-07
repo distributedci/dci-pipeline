@@ -828,10 +828,11 @@ by a name, `github` by default, and uses two per-user data files:
 - `~/.config/dci-pipeline/<instance>-stream`: the transport environment
   file, written by the installer. It only carries
   `DCI_GITHUB_STREAM_SOURCE`, the command producing the stream (for
-  example `mosquitto_sub -h mqtt.example.com -t github/webhooks`).
-  The GitHub token never goes in this file: `dci-github-stream` reads
-  `GITHUB_TOKEN` from its environment or from the `GITHUB_TOKEN=` line of
-  `~/.config/dci-pipeline/config`.
+  example `mosquitto_sub -h mqtt.example.com -t github/webhooks`). The
+  value is evaluated by bash, so arguments, pipes and quoting work as in
+  a shell. The GitHub token never goes in this file: `dci-github-stream`
+  reads `GITHUB_TOKEN` from its environment or from the `GITHUB_TOKEN=`
+  line of `~/.config/dci-pipeline/config`.
 
 Install an instance, look at its state and remove it:
 
@@ -840,6 +841,23 @@ $ dci-install-github-stream-service install --source 'mosquitto_sub -h mqtt.exam
 $ dci-install-github-stream-service --dry-run install --source 'mosquitto_sub -h mqtt.example.com -t github/webhooks'
 $ dci-install-github-stream-service status
 $ dci-install-github-stream-service uninstall
+```
+
+Before evaluating `DCI_GITHUB_STREAM_SOURCE`, the unit sources
+`~/.config/dci-pipeline/config` with `set -a` when that file is readable,
+so the transport may reference variables such as `$MQTT_TOKEN` instead of
+embedding the secret:
+
+```ShellSession
+$ dci-install-github-stream-service install --source 'mosquitto_sub -h mqtt.example.com -p 1883 -t github/webhooks -u "$MQTT_TOKEN"'
+```
+
+`status` and `status --json` print the transport command as written,
+never its expanded value, so the secret stays out of the journal and the
+terminal. Keep the central configuration file private:
+
+```ShellSession
+$ chmod 600 ~/.config/dci-pipeline/config
 ```
 
 `install` validates the rules with `dci-github-stream --check-config`
@@ -1946,3 +1964,10 @@ and `loginctl`, never `sudo`, and it writes nothing outside the home
 directory. It never copies a unit file: `systemctl --user enable` creates
 the `default.target.wants` symlink to the template shipped by the
 package.
+
+The installed unit sources `~/.config/dci-pipeline/config` (with
+`set -a`) when that file is readable before it evaluates
+`DCI_GITHUB_STREAM_SOURCE`, so the transport can reference variables like
+`$MQTT_TOKEN` and the secret stays out of the per-instance environment
+file. `status` prints the transport command unexpanded. Protect the
+central file with `chmod 600 ~/.config/dci-pipeline/config`.

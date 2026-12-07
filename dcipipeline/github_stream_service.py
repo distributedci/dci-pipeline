@@ -167,8 +167,9 @@ def run(command, input_text=None):
         return subprocess.run(
             command,
             input=input_text,
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             check=False,
         )
     except FileNotFoundError:
@@ -560,7 +561,9 @@ def build_parser():
         formatter_class=argparse.RawDescriptionHelpFormatter,
         parents=[common],
     )
-    subparsers = parser.add_subparsers(dest="command", required=True)
+    subparsers = parser.add_subparsers(dest="command")
+    # required= is not supported by the Python 3.6 argparse; set it after.
+    subparsers.required = True
 
     install = subparsers.add_parser(
         "install",

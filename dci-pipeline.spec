@@ -18,6 +18,11 @@ Requires:       dci-queue = %{version}-%{release}
 BuildRequires:  python3-devel
 BuildRequires:  python3-setuptools
 Requires:       python3-PyYAML
+# the dataclasses module is only a backport on EL8 / Python 3.6; it is part
+# of the Python standard library on newer distributions
+%if 0%{?rhel} && 0%{?rhel} <= 8
+Requires:       python3-dataclasses
+%endif
 Requires:       python3-dciclient >= 4.2.0
 Requires:       python3-ansible-runner
 Requires:       python3-libselinux

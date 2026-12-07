@@ -448,6 +448,8 @@ def test_the_unit_template_is_shipped_and_referenced():
     assert "TimeoutStopSec=" in unit
     assert "network-online.target" not in unit
     assert "/home" not in unit
+    assert 'eval "$${DCI_GITHUB_STREAM_SOURCE}"' in unit
+    assert ". %h/.config/dci-pipeline/config" in unit
 
 
 def test_install_dry_run_writes_nothing_and_calls_no_systemctl(sandbox, capsys):
@@ -536,6 +538,100 @@ def test_uninstall_dry_run_keeps_the_unit_enabled(sandbox, capsys):
     assert not sandbox.calls_with("systemctl ")
     out = capsys.readouterr().out
     assert f"systemctl --user disable --now {service.unit_name('github')}" in out
+
+
+def unit_execstart_body(home, instance="github"):
+    "return the bash body of the ExecStart line, with the specifiers resolved"
+    unit = (ROOT / "systemd" / service.UNIT_TEMPLATE).read_text(encoding="utf-8")
+    line = next(
+        candidate
+        for candidate in unit.splitlines()
+        if candidate.startswith("ExecStart=")
+    )
+    body = line.split("'", 1)[1].rsplit("'", 1)[0]
+    return body.replace("%h", str(home)).replace("%i", instance).replace("$$", "$")
+
+
+def capture_stream_transport(sandbox, source, config=None, config_mode=None):
+    """run the ExecStart bash body and a dci-github-stream that records stdin
+
+    Return the completed process and the bytes dci-github-stream received.
+    """
+    config_path = service.config_dir() / "config"
+    config_path.parent.mkdir(parents=True, exist_ok=True)
+    if config is not None:
+        config_path.write_text(config, encoding="utf-8")
+        if config_mode is not None:
+            config_path.chmod(config_mode)
+    captured = sandbox.state / "stream"
+    stream = sandbox.bin / "dci-github-stream"
+    stream.write_text('#!/bin/sh\ncat > "$FAKE_STATE/stream"\n', encoding="utf-8")
+    stream.chmod(0o755)
+    environment = dict(os.environ)
+    environment[service.ENV_VAR] = source
+    result = subprocess.run(
+        ["bash", "-c", unit_execstart_body(sandbox.home)],
+        env=environment,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        universal_newlines=True,
+    )
+    data = captured.read_text(encoding="utf-8") if captured.is_file() else ""
+    return result, data
+
+
+def test_unit_transport_evaluates_a_quoted_argument_and_a_pipe(sandbox):
+    # a quoted argument containing a space and a pipe only work because the
+    # transport is evaluated (eval), not just expanded ($VAR)
+    source = "printf '%s\\n' \"github/# topic\" | cat"
+    result, data = capture_stream_transport(sandbox, source)
+    assert result.returncode == 0, result.stderr
+    assert data == "github/# topic\n"
+
+
+def test_unit_transport_expands_a_variable_from_the_central_config(sandbox):
+    source = 'printf "%s\\n" "$MQTT_TOKEN"'
+    result, data = capture_stream_transport(
+        sandbox, source, config="MQTT_TOKEN=s3cret-token\n"
+    )
+    assert result.returncode == 0, result.stderr
+    assert data == "s3cret-token\n"
+
+
+@pytest.mark.parametrize("config_mode", [None, 0o000])
+def test_unit_transport_tolerates_a_missing_or_unreadable_central_config(
+    sandbox, config_mode
+):
+    source = "printf '%s\\n' literal"
+    config = "MQTT_TOKEN=unused\n" if config_mode is not None else None
+    result, data = capture_stream_transport(
+        sandbox, source, config=config, config_mode=config_mode
+    )
+    assert result.returncode == 0, result.stderr
+    assert data == "literal\n"
+
+
+def test_status_never_prints_the_expanded_secret(sandbox, capsys):
+    rules = sandbox.write_rules()
+    config = service.config_dir() / "config"
+    config.parent.mkdir(parents=True, exist_ok=True)
+    config.write_text("MQTT_TOKEN=s3cret-token\n", encoding="utf-8")
+    source = 'mosquitto_sub -h broker.example.com -t github/events -u "$MQTT_TOKEN"'
+    assert (
+        service.main(
+            ["prog", "install", "--source", source, "--linger", "--rules", str(rules)]
+        )
+        == 0
+    )
+    capsys.readouterr()
+    assert service.main(["prog", "status"]) == 0
+    text = capsys.readouterr().out
+    assert "s3cret-token" not in text
+    assert "$MQTT_TOKEN" in text
+    assert service.main(["prog", "status", "--json"]) == 0
+    as_json = capsys.readouterr().out
+    assert "s3cret-token" not in as_json
+    assert "$MQTT_TOKEN" in as_json
 
 
 # test_github_stream_service.py ends here

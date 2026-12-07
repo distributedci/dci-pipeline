@@ -24,13 +24,18 @@ Type=simple
 WorkingDirectory=%h
 SyslogIdentifier=dci-github-stream-%i
 EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
-# The transport command is the only thing the environment file provides.
-# It is expanded by the shell on purpose so that a command line with
-# arguments and pipes works unchanged. $$ keeps the expansion to bash.
+# The environment file provides the transport command as
+# DCI_GITHUB_STREAM_SOURCE. Its value is evaluated by bash (not merely
+# expanded) so that quoting, pipes and redirections are honoured. The
+# central ~/.config/dci-pipeline/config file is sourced when readable
+# first, so the transport can reference variables like $MQTT_TOKEN. The
+# value is only ever written by the installer into a 0600 file under
+# $HOME, which is why evaluating it is acceptable. $$ keeps the expansion
+# to bash.
 # Exit status 78 is reported by systemd as a configuration error and is
 # excluded from the restart policy, so a missing transport is a loud
 # failed unit instead of a silent active one.
-ExecStart=/bin/bash -c 'test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; $${DCI_GITHUB_STREAM_SOURCE} | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml'
+ExecStart=/bin/bash -c 'if [ -r %h/.config/dci-pipeline/config ]; then set -a; . %h/.config/dci-pipeline/config; set +a; fi; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; eval "$${DCI_GITHUB_STREAM_SOURCE}" | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml'
 Restart=always
 RestartSec=10
 RestartPreventExitStatus=78

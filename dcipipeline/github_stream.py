@@ -490,7 +490,7 @@ class RepoConfig:
     "the configuration of one repository"
 
     pattern: str
-    regex: re.Pattern
+    regex: "re.Pattern"
     skip: bool = False
     skip_labels: tuple = ()
     voting: bool = True
@@ -771,8 +771,9 @@ def list_hints(command=None, dry_run=False):
     try:
         proc = subprocess.run(
             list(key),
-            capture_output=True,
-            text=True,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            universal_newlines=True,
             timeout=HINT_TIMEOUT,
             check=False,
         )
@@ -1047,8 +1048,9 @@ class CommandRunner:
                 proc = subprocess.run(
                     ["bash", "-e", "-c", script],
                     input=stdin,
-                    capture_output=True,
-                    text=True,
+                    stdout=subprocess.PIPE,
+                    stderr=subprocess.PIPE,
+                    universal_newlines=True,
                     env=env,
                     timeout=timeout or self.timeout,
                     check=False,
