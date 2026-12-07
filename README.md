@@ -1430,6 +1430,87 @@ With `--all`, the report is an array holding one object per changed resource,
 and an empty array (`[]`) when nothing changed. Errors keep going to standard
 error with a non-zero status and print no report.
 
+#### Machine-readable listing
+
+`dci-queue list --json` prints the declared values of a whole pool as one
+JSON document, on standard output and nothing else there. The flag is
+opt-in because the human listing is parsed by scripts: without `--json` the
+command prints exactly what it always printed, byte for byte, whether values
+are declared or not:
+
+```ShellSession
+$ dci-queue list sno
+Resources on the sno pool: server05-sno server06-sno
+Available resources on the sno pool: server05-sno server06-sno
+Executing commands on the sno pool:
+Queued commands on the sno pool:
+
+$ dci-queue list sno --json
+{
+  "pool": "sno",
+  "resources": {
+    "server05-sno": {
+      "installed": true,
+      "ocp_version": "4.18.6"
+    },
+    "server06-sno": {
+      "installed": false
+    }
+  },
+  "available": [
+    "server05-sno",
+    "server06-sno"
+  ]
+}
+```
+
+`resources` holds one member per resource of the pool, in sorted order, with
+the declared values exactly as they were stored, and `available` lists the
+resources the pool can book right now. A resource with nothing declared maps
+to an empty object, so a pool without any declared value is still reported
+without an error. Removed resources are not listed.
+
+The values keep their stored type, which is what makes the document usable
+directly by `jq`: a boolean compares with `== true` and never with
+`== "true"`. `ocp_version` and `ocp_series` stay two separate plain values, so
+a filter selects on the exact field it needs:
+
+```ShellSession
+$ dci-queue list sno --json | jq -r '.resources | to_entries[] | select(.value.installed == true) | .key'
+server05-sno
+```
+
+A resource name after the pool reports that resource only, with the same key
+names as the write report of `set-attr --json`:
+
+```ShellSession
+$ dci-queue list sno server05-sno --json
+{
+  "pool": "sno",
+  "resource": "server05-sno",
+  "attributes": {
+    "installed": true,
+    "ocp_version": "4.18.6"
+  }
+}
+```
+
+Without a pool the document holds the available pool names:
+
+```ShellSession
+$ dci-queue list --json
+{
+  "pools": [
+    "sno"
+  ]
+}
+```
+
+The listing is read-only: it reads the stores and reports them, it never
+creates, changes or removes a store, and it never books a resource. An
+undeclared resource stays undeclared after a `--json` listing, and an unknown
+pool fails with a non-zero status and no document on standard output.
+
 #### Applying the same change to a whole pool
 
 `--all` applies the same change to every resource of the pool. The resource

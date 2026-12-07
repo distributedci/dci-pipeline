@@ -1112,6 +1112,106 @@ class TestQueue(unittest.TestCase):
         self.assertEqual(rc, 0)
         self.assertIn("[resA,resB]", output)
 
+    def test_list_json_pool(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        self.declare("sno", "server05-sno", "installed=true", "ocp_version='4.18.6'")
+        rc, output, _ = self.run_queue("list", "sno", "--json")
+        self.assertEqual(rc, 0)
+        report = json.loads(output)
+        self.assertEqual(set(report), {"pool", "resources", "available"})
+        self.assertEqual(report["pool"], "sno")
+        self.assertIs(report["resources"]["server05-sno"]["installed"], True)
+        version = report["resources"]["server05-sno"]["ocp_version"]
+        self.assertIsInstance(version, str)
+        self.assertEqual(version, "4.18.6")
+        self.assertEqual(report["resources"]["server06-sno"], {})
+        self.assertEqual(report["available"], ["server05-sno", "server06-sno"])
+
+    def test_list_human_unchanged_with_values(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        self.declare("sno", "server05-sno", "installed=true")
+        self.assertEqual(self.stored_attrs("sno", "server05-sno"), {"installed": True})
+        rc, before, _ = self.run_queue("list", "sno")
+        self.assertEqual(rc, 0)
+        self.assertNotIn("installed", before)
+        shutil.rmtree(os.path.join(self.queue_dir, "attr", "sno"))
+        rc, after, _ = self.run_queue("list", "sno")
+        self.assertEqual(rc, 0)
+        self.assertEqual(before, after)
+
+    def test_list_json_attribute_free_pool(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        rc, output, stderr = self.run_queue("list", "sno", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(stderr, "")
+        report = json.loads(output)
+        self.assertEqual(report["resources"], {"server05-sno": {}, "server06-sno": {}})
+
+    def test_list_json_single_resource(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        self.declare("sno", "server05-sno", "has_radio=true")
+        rc, output, _ = self.run_queue("list", "sno", "server05-sno", "--json")
+        self.assertEqual(rc, 0)
+        report = json.loads(output)
+        self.assertEqual(set(report), {"pool", "resource", "attributes"})
+        self.assertEqual(report["pool"], "sno")
+        self.assertEqual(report["resource"], "server05-sno")
+        self.assertIs(report["attributes"]["has_radio"], True)
+
+    @unittest.skipUnless(shutil.which("jq"), "requires jq")
+    def test_list_json_feeds_jq(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        self.declare("sno", "server05-sno", "installed=true")
+        self.declare("sno", "server06-sno", "installed=false")
+        _, output, _ = self.run_queue("list", "sno", "--json")
+        completed = subprocess.run(
+            [
+                "jq",
+                "-r",
+                ".resources | to_entries[] | select(.value.installed == true) | .key",
+            ],
+            input=output,
+            check=True,
+            universal_newlines=True,
+            stdout=subprocess.PIPE,
+        )
+        self.assertEqual(completed.stdout.split(), ["server05-sno"])
+
+    def test_list_json_is_read_only(self):
+        self.add_pool_with_resources("sno", "server05-sno", "server06-sno")
+        self.declare("sno", "server05-sno", "installed=true")
+        before = self.tree_snapshot()
+        self.assertFalse(
+            os.path.exists(attrs.attr_path(self.queue_dir, "sno", "server06-sno"))
+        )
+        rc, _, _ = self.run_queue("list", "sno", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(self.tree_snapshot(), before)
+        self.assertFalse(
+            os.path.exists(attrs.attr_path(self.queue_dir, "sno", "server06-sno"))
+        )
+
+    def test_list_json_empty_pool(self):
+        self.add_pool_with_resources("sno")
+        rc, output, _ = self.run_queue("list", "sno", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(
+            json.loads(output), {"pool": "sno", "resources": {}, "available": []}
+        )
+
+    def test_list_json_missing_pool(self):
+        self.add_pool_with_resources("sno", "server05-sno")
+        rc, output, stderr = self.run_queue("list", "unknown", "--json")
+        self.assertEqual(rc, 1)
+        self.assertEqual(output, "")
+        self.assertNotEqual(stderr, "")
+
+    def test_list_json_without_pool(self):
+        self.add_pool_with_resources("8nodes")
+        rc, output, _ = self.run_queue("list", "--json")
+        self.assertEqual(rc, 0)
+        self.assertEqual(json.loads(output), {"pools": ["8nodes"]})
+
     def test_log_level(self):
         self.assertEqual(
             main.main(["dci-queue", "-l", "CRITICAL", "add-pool", "-n", "8nodes"]), 0

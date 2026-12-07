@@ -96,6 +96,9 @@ _dci_queue() {
             set-attr)
                 opts="-h --help --all --unset --clear --no-restore --json"
                 ;;
+            list)
+                opts="-h --help --json"
+                ;;
             *)
                 return 0
                 ;;
@@ -128,7 +131,7 @@ _dci_queue() {
                 COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
                 return 0
                 ;;
-            set-attr|show-attr)
+            set-attr|show-attr|list)
                 if [ "$verb" = "set-attr" ] && (( all_resources )); then
                     return 0
                 fi
