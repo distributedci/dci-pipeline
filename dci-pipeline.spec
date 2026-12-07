@@ -1,6 +1,6 @@
 Name:           dci-pipeline
 # to keep in sync with setup.py and Dockerfile
-Version:        0.17.0
+Version:        0.18.0
 Release:        1.VERS%{?dist}
 Summary:        CI pipeline management for DCI jobs
 License:        ASL 2.0
@@ -153,6 +153,8 @@ exit 0
 %attr(2770, dci-queue, dci-queue) /var/lib/dci-queue
 
 %changelog
+* Mon Dec 07 2026 Coding Agent <dcibot@redhat.com> 0.18.0-1
+- dci-queue: add a --json output to the list command
 * Sun Dec 06 2026 Coding Agent <dcibot@redhat.com> 0.17.0-1
 - dci-queue: include the pool specification in booking and export bare pool names
 - dci-auto-launch: accept a pool specification in a Test hint
