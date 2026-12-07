@@ -54,9 +54,24 @@ jobs:
           unit=systemd/dci-github-stream@.service
           for expected in \
             'eval "$${DCI_GITHUB_STREAM_SOURCE}"' \
-            '. %h/.config/dci-pipeline/config'; do
+            '. %h/.config/dci-pipeline/config' \
+            'tee -a' \
+            '%h/.local/state/log/dci-github-stream'; do
             if ! grep -qF "$expected" "$unit"; then
               echo "::error::$unit is missing $expected"
+              exit 1
+            fi
+          done
+
+      - name: Check the unit avoids the systemd 239 breakage
+        run: |
+          unit=systemd/dci-github-stream@.service
+          # LogsDirectory= + StandardOutput=append: opens stdout before the
+          # directory is created on systemd 239, which turns the unit into a
+          # failure (ExecMainStatus=209) instead of writing the log.
+          for rejected in 'LogsDirectory=' 'StandardOutput=append:'; do
+            if grep -qF "$rejected" "$unit"; then
+              echo "::error::$unit must not use $rejected"
               exit 1
             fi
           done

@@ -38,11 +38,18 @@ pointing to the template unit shipped by the dci-pipeline package
 (/usr/lib/systemd/user/dci-github-stream@.service), so upgrading the
 package upgrades the unit of every instance.
 
+The unit writes the output of the stream to a user-owned log file,
+~/.local/state/log/dci-github-stream/<instance>.log, and to journald.
+The file is what `status` and `logs` read: on systemd 239 (EL8) the user
+journal is volatile and only root can read it, so `journalctl --user`
+is not usable by the owning user.
+
 Sub-commands:
 
   install    validate the rules, write the environment file and enable
              and start the unit (opt-in --linger, opt-in --restart)
   status     report the state of the instance (--json for one object)
+  logs       print the tail of the log file (--follow to keep reading)
   uninstall  disable and stop the unit, keeping the two data files
 
 Every sub-command accepts the global --dry-run option: it prints the
@@ -73,6 +80,14 @@ UNIT_PREFIX = "dci-github-stream"
 # honoured for testing and for running from a source checkout
 UNIT_DIR_ENV = "DCI_GITHUB_STREAM_UNIT_DIR"
 CONFIG_SUBDIR = Path(".config") / "dci-pipeline"
+# the unit writes its output to this user-owned directory below the home
+STATE_LOG_SUBDIR = Path(".local") / "state" / "log" / UNIT_PREFIX
+# rotation threshold of the log file; mirrors the 10485760 byte check of
+# the ExecStart wrapper of the unit template, which renames the file to
+# <log>.1 (one generation) before the next run
+LOG_MAX_BYTES = 10 * 1024 * 1024
+# how much of the tail of the log file last_log_line() reads at most
+LOG_TAIL_BYTES = 4096
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
 # where a package can install a systemd user unit template
 UNIT_DIRS = (
@@ -117,6 +132,16 @@ def config_dir():
 def env_file(instance):
     "return the transport environment file of an instance"
     return config_dir() / f"{instance}-stream"
+
+
+def log_dir():
+    "return the directory of the user-owned log file of the unit"
+    return home_dir() / STATE_LOG_SUBDIR
+
+
+def log_file(instance):
+    "return the user-owned log file the unit of an instance writes"
+    return log_dir() / f"{instance}.log"
 
 
 def rules_file(instance):
@@ -277,8 +302,41 @@ def service_state(instance):
     }
 
 
+def read_last_line(path):
+    """return the last non-empty line of a file, reading only its tail
+
+    Only the last LOG_TAIL_BYTES bytes are read, so a 10 MB log file costs
+    nothing. Return an empty string when the file does not exist, cannot
+    be read or holds no non-empty line.
+    """
+    try:
+        with path.open("rb") as stream:
+            stream.seek(0, os.SEEK_END)
+            size = stream.tell()
+            start = max(0, size - LOG_TAIL_BYTES)
+            stream.seek(start)
+            data = stream.read()
+    except OSError:
+        return ""
+    lines = [
+        line for line in data.decode("utf-8", "replace").splitlines() if line.strip()
+    ]
+    if start > 0 and len(lines) > 1:
+        # the first line of the window is probably truncated
+        lines = lines[1:]
+    return lines[-1] if lines else ""
+
+
 def last_log_line(instance):
-    "return the last journal line of the unit of an instance"
+    """return the last log line of the unit of an instance
+
+    The user-owned log file written by the unit is the primary source; the
+    journal is only consulted when the file is missing or empty, because
+    on systemd 239 the user journal is volatile and only readable by root.
+    """
+    line = read_last_line(log_file(instance))
+    if line:
+        return line
     result = run(
         [
             "journalctl",
@@ -294,6 +352,27 @@ def last_log_line(instance):
     )
     lines = result.stdout.strip().splitlines()
     return lines[-1] if result.returncode == 0 and lines else ""
+
+
+def format_size(size):
+    "return a human readable size"
+    if size >= 1024 * 1024:
+        return f"{size / (1024 * 1024):.1f} MB"
+    if size >= 1024:
+        return f"{size / 1024:.1f} kB"
+    return f"{size} B"
+
+
+def describe_log_file(path):
+    "return the log file path followed by its size or a rotated note"
+    try:
+        size = Path(path).stat().st_size
+    except OSError:
+        return f"{path} (missing)"
+    text = f"{path} ({format_size(size)})"
+    if size >= LOG_MAX_BYTES:
+        text += " (rotates to .1 at the next start)"
+    return text
 
 
 def collect_status(instance):
@@ -312,6 +391,7 @@ def collect_status(instance):
             "rules_exists": rules.is_file(),
             "env_file": str(env),
             "env_file_exists": env.is_file(),
+            "log_file": str(log_file(instance)),
             "source": read_source(env),
             "last_log": last_log_line(instance),
         }
@@ -344,6 +424,7 @@ def print_status(status, as_json=False):
         f"env file:       {status['env_file']} "
         f"({'found' if status['env_file_exists'] else 'missing'})"
     )
+    print(f"log file:       {describe_log_file(status['log_file'])}")
     print(f"transport:      {status['source'] or '(not set)'}")
     print(f"last log line:  {status['last_log'] or '(none)'}")
 
@@ -383,6 +464,7 @@ def print_install_plan(instance, env, source, template, args):
         unchanged = False
     print("dry run:        no file is written and no systemd command is run")
     print(f"env file:       {env} ({'unchanged' if unchanged else 'would be written'})")
+    print(f"log file:       {log_file(instance)}")
     print(f"transport:      {source}")
     print(f"unit template:  {template}")
     print("systemctl --user daemon-reload")
@@ -456,6 +538,7 @@ def command_install(args):
 
     written = write_env_file(env, env_content(source))
     print(f"env file:       {env} ({'written' if written else 'unchanged'})")
+    print(f"log file:       {log_file(instance)}")
 
     reload_result = systemctl("daemon-reload")
     if reload_result.returncode != 0:
@@ -509,6 +592,38 @@ def command_status(args):
     status = collect_status(args.instance)
     print_status(status, as_json=args.json)
     return 0 if status_is_healthy(status) else 1
+
+
+def command_logs(args):
+    """print the tail of the user-owned log file of an instance
+
+    The log file is written by the unit itself. Never escalate privileges:
+    on systemd 239 the journal of the user is only readable by root, which
+    is exactly why the unit writes this file.
+    """
+    path = log_file(args.instance)
+    if not path.is_file():
+        print(
+            f"{PROG}: {path}: no log file yet: start the unit and check "
+            f"'systemctl --user status {unit_name(args.instance)}'",
+            file=sys.stderr,
+        )
+        return 1
+    count = max(1, args.lines)
+    if not args.follow:
+        try:
+            text = path.read_text(encoding="utf-8", errors="replace")
+        except OSError as exc:
+            print(f"{PROG}: {path}: {exc}", file=sys.stderr)
+            return 1
+        for line in text.splitlines()[-count:]:
+            print(line)
+        return 0
+    try:
+        return subprocess.call(["tail", "-n", str(count), "-f", str(path)])
+    except OSError as exc:
+        print(f"{PROG}: cannot run tail: {exc}", file=sys.stderr)
+        return 1
 
 
 def command_uninstall(args):
@@ -616,6 +731,32 @@ def build_parser():
         help="print exactly one JSON object",
     )
     status.set_defaults(func=command_status)
+
+    logs = subparsers.add_parser(
+        "logs",
+        parents=[common],
+        help="print the tail of the user-owned log file of the instance",
+        description=(
+            "print the last lines of "
+            "~/.local/state/log/dci-github-stream/<instance>.log, the log "
+            "file the unit writes; journald keeps a second copy which, on "
+            "systemd 239, is only readable by root"
+        ),
+    )
+    logs.add_argument(
+        "--lines",
+        type=int,
+        default=20,
+        metavar="N",
+        help="number of lines to print (default: 20)",
+    )
+    logs.add_argument(
+        "--follow",
+        "-f",
+        action="store_true",
+        help="keep printing new lines with 'tail -f'",
+    )
+    logs.set_defaults(func=command_logs)
 
     uninstall = subparsers.add_parser(
         "uninstall",

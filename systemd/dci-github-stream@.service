@@ -35,7 +35,21 @@ EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
 # Exit status 78 is reported by systemd as a configuration error and is
 # excluded from the restart policy, so a missing transport is a loud
 # failed unit instead of a silent active one.
-ExecStart=/bin/bash -c 'if [ -r %h/.config/dci-pipeline/config ]; then set -a; . %h/.config/dci-pipeline/config; set +a; fi; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; eval "$${DCI_GITHUB_STREAM_SOURCE}" | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml'
+#
+# Log sink: the output of the unit goes to a user-owned file
+# (%h/.local/state/log/dci-github-stream/%i.log) *and* to journald. The
+# file is created by this unit itself (mkdir -p), so a hand-installed unit
+# works and a deleted directory self-heals. It is needed because on
+# systemd 239 (EL8) the user journal is kept in volatile storage under
+# /run/log/journal, which only root can read: `journalctl --user -u`
+# fails for the owning user, so journald alone is not usable for them.
+# journald stays the second sink because `tee` also writes to its
+# standard output. `{ ...; } 2>&1 | tee -a` keeps the standard error of
+# the transport in the file, and `set -o pipefail` keeps the exit status
+# of the consumer (ExecMainStatus), so a failure is still reported by
+# systemd. Rotation is a 10 MB size check done here (one .1 generation,
+# no logrotate dependency).
+ExecStart=/bin/bash -c 'if [ -r %h/.config/dci-pipeline/config ]; then set -a; . %h/.config/dci-pipeline/config; set +a; fi; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; logdir=%h/.local/state/log/dci-github-stream; mkdir -p "$${logdir}"; log="$${logdir}/%i.log"; if [ -f "$${log}" ] && [ "$$(wc -c < "$${log}")" -ge 10485760 ]; then mv -f "$${log}" "$${log}.1"; fi; { eval "$${DCI_GITHUB_STREAM_SOURCE}" | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml; } 2>&1 | tee -a "$${log}"'
 Restart=always
 RestartSec=10
 RestartPreventExitStatus=78

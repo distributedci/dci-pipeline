@@ -893,15 +893,36 @@ Without linger the service does not survive a logout nor a reboot.
 to the template shipped by the package: no unit file is copied, so
 upgrading the package upgrades the unit of every instance. `status
 --json` prints exactly one JSON object (unit state, enablement, linger,
-rules and environment file paths, transport, last journal line) and exits
-non-zero when the unit is not active or linger is off. `uninstall`
-disables and stops the unit but keeps both data files.
+rules and environment file paths, log file, transport, last log line)
+and exits non-zero when the unit is not active or linger is off.
+`uninstall` disables and stops the unit but keeps both data files.
 
-The journal carries the decision line of every handled event:
+The output of the unit is written to a file owned by the user running the
+service and the file is the one to read: on systemd 239 (EL8) the user
+journal lives in volatile storage under `/run/log/journal`, which only
+root can read, so `journalctl --user -u dci-github-stream@<instance>`
+returns nothing for the owning user. `logs` prints the tail of
+`~/.local/state/log/dci-github-stream/<instance>.log` (the unit creates
+the directory itself, and recreates it when it is deleted):
 
 ```ShellSession
-$ journalctl --user -u dci-github-stream@github -f
+$ dci-install-github-stream-service logs -f
 decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=0
+```
+
+`logs --lines N` prints the last N lines (20 by default) without
+following. The file is rotated by the unit itself: when it reaches 10 MB
+at startup it is renamed to `<instance>.log.1` (one generation is kept)
+and a fresh file is opened.
+
+journald stays a second sink: `tee` also writes to the standard output of
+the unit, and `SyslogIdentifier=` keeps the entries tagged. On systemd
+239, splitting the journal by user requires persistent storage
+(`Storage=persistent` in `journald.conf`) and root rights, so reading the
+second copy means:
+
+```ShellSession
+$ sudo journalctl -t dci-github-stream-<instance> -f
 ```
 
 To roll back to a hand written loop, disable the unit (or run
@@ -1947,6 +1968,7 @@ Usage:
 ```ShellSession
 $ dci-install-github-stream-service [--instance NAME] [--dry-run] install [--source CMD] [--rules FILE] [--linger] [--restart]
 $ dci-install-github-stream-service [--instance NAME] [--dry-run] status [--json]
+$ dci-install-github-stream-service [--instance NAME] logs [--lines N] [--follow]
 $ dci-install-github-stream-service [--instance NAME] [--dry-run] uninstall
 ```
 
@@ -1954,6 +1976,11 @@ The instance name defaults to `github`. It selects the unit instance
 (`dci-github-stream@<instance>.service`) and the two data files
 `~/.config/dci-pipeline/<instance>-stream.yml` (rules) and
 `~/.config/dci-pipeline/<instance>-stream` (transport environment file).
+The unit also writes `~/.local/state/log/dci-github-stream/<instance>.log`,
+which `status` (as `log file:` and the `log_file` key of `--json`) and
+`logs` report. `logs --lines N` prints the last N lines (20 by default)
+and `logs --follow` streams new ones with `tail -f`; both read the file,
+never the journal, so no privilege is needed.
 `--rules` points `install` at another rules file (`--config` is an
 alias). `--dry-run` prints the planned actions of the sub-command without
 writing a file nor running `systemctl`/`loginctl`; the rules validation

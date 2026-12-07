@@ -198,6 +198,7 @@ def test_install_writes_a_private_env_file_and_enables_the_unit(sandbox, capsys)
     out = capsys.readouterr().out
     assert "env file:" in out
     assert "started" in out
+    assert str(service.log_file("github")) in out
 
 
 def test_install_is_idempotent_and_does_not_restart(sandbox, capsys):
@@ -450,6 +451,13 @@ def test_the_unit_template_is_shipped_and_referenced():
     assert "/home" not in unit
     assert 'eval "$${DCI_GITHUB_STREAM_SOURCE}"' in unit
     assert ". %h/.config/dci-pipeline/config" in unit
+    # the unit writes a user-owned log file and keeps journald as a second
+    # sink; LogsDirectory=/StandardOutput=append: are unusable on 239
+    assert "logdir=%h/.local/state/log/dci-github-stream" in unit
+    assert 'tee -a "$${log}"' in unit
+    assert "10485760" in unit
+    assert "LogsDirectory=" not in unit
+    assert "StandardOutput=append:" not in unit
 
 
 def test_install_dry_run_writes_nothing_and_calls_no_systemctl(sandbox, capsys):
@@ -552,6 +560,14 @@ def unit_execstart_body(home, instance="github"):
     return body.replace("%h", str(home)).replace("%i", instance).replace("$$", "$")
 
 
+def stream_log(instance="github"):
+    "return the content of the user-owned log file the unit writes"
+    path = service.log_file(instance)
+    if not path.is_file():
+        return ""
+    return path.read_text(encoding="utf-8")
+
+
 def capture_stream_transport(sandbox, source, config=None, config_mode=None):
     """run the ExecStart bash body and a dci-github-stream that records stdin
 
@@ -565,7 +581,10 @@ def capture_stream_transport(sandbox, source, config=None, config_mode=None):
             config_path.chmod(config_mode)
     captured = sandbox.state / "stream"
     stream = sandbox.bin / "dci-github-stream"
-    stream.write_text('#!/bin/sh\ncat > "$FAKE_STATE/stream"\n', encoding="utf-8")
+    stream.write_text(
+        '#!/bin/sh\ncat > "$FAKE_STATE/stream"\necho "stream done"\n',
+        encoding="utf-8",
+    )
     stream.chmod(0o755)
     environment = dict(os.environ)
     environment[service.ENV_VAR] = source
@@ -587,6 +606,16 @@ def test_unit_transport_evaluates_a_quoted_argument_and_a_pipe(sandbox):
     result, data = capture_stream_transport(sandbox, source)
     assert result.returncode == 0, result.stderr
     assert data == "github/# topic\n"
+    # the unit also writes the output to a user-owned log file, and keeps
+    # writing to its standard output (journald is the second sink)
+    log = service.log_file("github")
+    assert log == sandbox.home / ".local/state/log/dci-github-stream/github.log"
+    assert log.is_file()
+    assert stream_log() == "stream done\n"
+    assert result.stdout == "stream done\n"
+    # the log file never holds the transport command itself
+    assert service.ENV_VAR not in stream_log()
+    assert "printf" not in stream_log()
 
 
 def test_unit_transport_expands_a_variable_from_the_central_config(sandbox):
@@ -609,6 +638,98 @@ def test_unit_transport_tolerates_a_missing_or_unreadable_central_config(
     )
     assert result.returncode == 0, result.stderr
     assert data == "literal\n"
+
+
+def test_unit_exit_status_survives_tee(sandbox):
+    # { ...; } 2>&1 | tee -a keeps the exit status through pipefail, and the
+    # standard error of the transport reaches both the file and journald
+    source = "sh -c 'echo boom >&2; exit 3'"
+    result, _ = capture_stream_transport(sandbox, source)
+    assert result.returncode == 3
+    assert "boom" in stream_log()
+    assert "boom" in result.stdout
+
+
+def test_unit_rotates_the_log_file(sandbox):
+    log = service.log_file("github")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    with log.open("wb") as stream:
+        stream.seek(service.LOG_MAX_BYTES - 1)
+        stream.write(b"\n")
+    assert log.stat().st_size == service.LOG_MAX_BYTES
+    result, _ = capture_stream_transport(sandbox, "printf '%s\\n' rotated")
+    assert result.returncode == 0, result.stderr
+    rotated = log.with_name(log.name + ".1")
+    assert rotated.is_file()
+    assert rotated.stat().st_size >= service.LOG_MAX_BYTES
+    # a fresh log file is opened and receives the new output
+    assert stream_log() == "stream done\n"
+
+
+def test_last_log_line_reads_the_log_file_without_journalctl(sandbox):
+    path = service.log_file("github")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("first\ndecision: repo=a action=opened\n\n", encoding="utf-8")
+    assert service.last_log_line("github") == "decision: repo=a action=opened"
+    assert not sandbox.calls_with("journalctl ")
+
+
+def test_last_log_line_reads_only_the_tail_of_a_big_file(sandbox):
+    path = service.log_file("github")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(("x" * 100 + "\n") * 200 + "very last line\n", encoding="utf-8")
+    assert path.stat().st_size > service.LOG_TAIL_BYTES
+    assert service.last_log_line("github") == "very last line"
+
+
+def test_last_log_line_falls_back_to_the_journal(sandbox):
+    assert service.last_log_line("github") == (
+        "dci-github-stream@github: waiting for events"
+    )
+    assert sandbox.calls_with("journalctl --user -u dci-github-stream@github")
+
+
+def test_status_reports_the_log_file(sandbox, capsys):
+    path = service.log_file("github")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("decision: repo=a action=opened\n", encoding="utf-8")
+    assert service.main(["prog", "status", "--json"]) == 1
+    status = json.loads(capsys.readouterr().out)
+    assert status["log_file"] == str(path)
+    assert status["last_log"] == "decision: repo=a action=opened"
+    assert not sandbox.calls_with("journalctl ")
+    assert service.main(["prog", "status"]) == 1
+    out = capsys.readouterr().out
+    assert "log file:" in out
+    assert str(path) in out
+
+
+def test_logs_prints_the_tail(sandbox, capsys):
+    path = service.log_file("github")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("\n".join(f"line {index}" for index in range(1, 31)) + "\n")
+    assert service.main(["prog", "logs", "--lines", "3"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["line 28", "line 29", "line 30"]
+
+
+def test_logs_follow_runs_tail(sandbox):
+    path = service.log_file("github")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("line\n", encoding="utf-8")
+    tail = sandbox.bin / "tail"
+    tail.write_text('#!/bin/sh\necho "tail $*" >> "$FAKE_LOG"\n', encoding="utf-8")
+    tail.chmod(0o755)
+    assert service.main(["prog", "logs", "--follow"]) == 0
+    assert sandbox.calls_with("tail ") == [f"tail -n 20 -f {path}"]
+
+
+def test_logs_reports_a_missing_log_file(sandbox, capsys):
+    path = service.log_file("github")
+    assert service.main(["prog", "logs"]) != 0
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "systemctl --user status dci-github-stream@github.service" in err
+    assert not sandbox.calls_with("sudo")
 
 
 def test_status_never_prints_the_expanded_secret(sandbox, capsys):
