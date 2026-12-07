@@ -20,7 +20,7 @@ import logging
 import os
 import sys
 
-from dciqueue import lib
+from dciqueue import attrs, lib
 from dciqueue.run_cmd import EXT
 
 log = logging.getLogger(__name__)
@@ -33,12 +33,28 @@ def register_command(subparsers):
         COMMAND, help="List the commands scheduled on a pool of resources"
     )
     parser.add_argument("pool", help="Name of the pool", nargs="?", default=None)
+    parser.add_argument(
+        "resource",
+        help="Name of a single resource to report with --json",
+        nargs="?",
+        default=None,
+    )
+    parser.add_argument(
+        "--json",
+        action="store_true",
+        default=False,
+        help="Emit the declared values as JSON instead of the human listing",
+    )
     return COMMAND
 
 
 def execute_command(args):
     if args.pool is None:
         d = os.path.join(args.top_dir, "pool")
+        if args.json:
+            pools = sorted(os.listdir(d)) if os.path.isdir(d) else []
+            print(json.dumps({"pools": pools}, indent=2))
+            return 0
         if os.path.exists(d):
             p = os.listdir(d)
             if len(p) == 0:
@@ -55,6 +71,17 @@ def execute_command(args):
 
     if not lib.check_pool(args.top_dir, args.pool):
         return 1
+
+    # the JSON output is read-only: report before lib.get_seq() creates the
+    # sequence lock file of the pool
+    if args.json:
+        try:
+            report = json_report(args)
+        except ValueError as excp:
+            lib.error(str(excp))
+            return 1
+        print(json.dumps(report, indent=2))
+        return 0
 
     first, next = lib.get_seq(args)
 
@@ -121,6 +148,38 @@ def execute_command(args):
         display_cmd(args, str(fname))
 
     return 0
+
+
+def json_report(args):
+    """Return the machine-readable report of the declared attribute values.
+
+    The whole pool reports one member per resource directory, with the
+    values loaded verbatim and an empty object when nothing is declared.
+    A single resource reports the same key names as the write report of
+    set-attr, so both options share one vocabulary.
+    """
+    if args.resource is not None:
+        if (
+            args.resource in (".", "..")
+            or os.sep in args.resource
+            or (os.altsep and os.altsep in args.resource)
+        ):
+            raise ValueError("%s is not a valid resource name" % args.resource)
+        return {
+            "pool": args.pool,
+            "resource": args.resource,
+            "attributes": attrs.load_attrs(args.top_dir, args.pool, args.resource),
+        }
+    pool_dir = os.path.join(args.top_dir, "pool", args.pool)
+    available_dir = os.path.join(args.top_dir, "available", args.pool)
+    names = sorted(os.listdir(pool_dir))
+    return {
+        "pool": args.pool,
+        "resources": {
+            name: attrs.load_attrs(args.top_dir, args.pool, name) for name in names
+        },
+        "available": sorted(os.listdir(available_dir)),
+    }
 
 
 def get_resources(data):
