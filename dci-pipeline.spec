@@ -168,8 +168,6 @@ exit 0
 %changelog
 * Mon Dec 07 2026 Coding Agent <dcibot@redhat.com> 0.18.0-1
 - dci-queue: add a --json output to the list command
-
-* Sun Dec 06 2026 Coding Agent <dcibot@redhat.com> 0.18.0-1
 - ship a systemd user unit template and an installer for dci-github-stream
 - dci-github-stream: add --check-config and one decision log line per selected rule
 

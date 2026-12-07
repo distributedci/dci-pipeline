@@ -712,7 +712,7 @@ def test_logs_prints_the_tail(sandbox, capsys):
     assert capsys.readouterr().out.splitlines() == ["line 28", "line 29", "line 30"]
 
 
-def test_logs_follow_runs_tail(sandbox):
+def test_logs_follow_reopens_the_file_by_name(sandbox):
     path = service.log_file("github")
     path.parent.mkdir(parents=True, exist_ok=True)
     path.write_text("line\n", encoding="utf-8")
@@ -720,7 +720,9 @@ def test_logs_follow_runs_tail(sandbox):
     tail.write_text('#!/bin/sh\necho "tail $*" >> "$FAKE_LOG"\n', encoding="utf-8")
     tail.chmod(0o755)
     assert service.main(["prog", "logs", "--follow"]) == 0
-    assert sandbox.calls_with("tail ") == [f"tail -n 20 -f {path}"]
+    # -F, not -f: tail re-opens the file by name so it survives the 10 MB
+    # rotation of the log file to <log>.1
+    assert sandbox.calls_with("tail ") == [f"tail -n 20 -F {path}"]
 
 
 def test_logs_reports_a_missing_log_file(sandbox, capsys):

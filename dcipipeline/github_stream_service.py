@@ -49,7 +49,8 @@ Sub-commands:
   install    validate the rules, write the environment file and enable
              and start the unit (opt-in --linger, opt-in --restart)
   status     report the state of the instance (--json for one object)
-  logs       print the tail of the log file (--follow to keep reading)
+  logs       print the tail of the log file (--follow keeps reading, with
+             `tail -F` so a rotation to <log>.1 does not stop it)
   uninstall  disable and stop the unit, keeping the two data files
 
 Every sub-command accepts the global --dry-run option: it prints the
@@ -84,7 +85,7 @@ CONFIG_SUBDIR = Path(".config") / "dci-pipeline"
 STATE_LOG_SUBDIR = Path(".local") / "state" / "log" / UNIT_PREFIX
 # rotation threshold of the log file; mirrors the 10485760 byte check of
 # the ExecStart wrapper of the unit template, which renames the file to
-# <log>.1 (one generation) before the next run
+# <log>.1 (one generation) at the next start when it is already that big
 LOG_MAX_BYTES = 10 * 1024 * 1024
 # how much of the tail of the log file last_log_line() reads at most
 LOG_TAIL_BYTES = 4096
@@ -620,7 +621,7 @@ def command_logs(args):
             print(line)
         return 0
     try:
-        return subprocess.call(["tail", "-n", str(count), "-f", str(path)])
+        return subprocess.call(["tail", "-n", str(count), "-F", str(path)])
     except OSError as exc:
         print(f"{PROG}: cannot run tail: {exc}", file=sys.stderr)
         return 1
@@ -754,7 +755,10 @@ def build_parser():
         "--follow",
         "-f",
         action="store_true",
-        help="keep printing new lines with 'tail -f'",
+        help=(
+            "keep printing new lines with 'tail -F', which re-opens the "
+            "file by name so it survives the rotation to <log>.1"
+        ),
     )
     logs.set_defaults(func=command_logs)
 

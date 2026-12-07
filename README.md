@@ -911,9 +911,22 @@ decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=0
 ```
 
 `logs --lines N` prints the last N lines (20 by default) without
-following. The file is rotated by the unit itself: when it reaches 10 MB
-at startup it is renamed to `<instance>.log.1` (one generation is kept)
-and a fresh file is opened.
+following. Rotation is evaluated when the unit starts (and on each
+restart), not while it runs: the wrapper renames the file to
+`<instance>.log.1` when it is already 10 MB at that moment and opens a
+fresh file, keeping one generation only. A healthy daemon started once by
+linger can therefore grow past 10 MB — at roughly 150 B per event, that is
+years of events — and stop/restarting the unit forces a rotation:
+
+```ShellSession
+$ systemctl --user restart dci-github-stream@<instance>
+```
+
+A lossless alternative would be for `dci-github-stream` itself to own the
+file (`--log-file` plus a `logging.handlers.RotatingFileHandler`), so the
+size is checked on every write; that is a deliberate non-goal of this
+change, which keeps the wrapper-only approach and no logrotate/RPM
+dependency.
 
 journald stays a second sink: `tee` also writes to the standard output of
 the unit, and `SyslogIdentifier=` keeps the entries tagged. On systemd
@@ -1979,8 +1992,9 @@ The instance name defaults to `github`. It selects the unit instance
 The unit also writes `~/.local/state/log/dci-github-stream/<instance>.log`,
 which `status` (as `log file:` and the `log_file` key of `--json`) and
 `logs` report. `logs --lines N` prints the last N lines (20 by default)
-and `logs --follow` streams new ones with `tail -f`; both read the file,
-never the journal, so no privilege is needed.
+and `logs --follow` streams new ones with `tail -F` (it re-opens the file
+by name, so a rotation to `<instance>.log.1` does not stop it); both read
+the file, never the journal, so no privilege is needed.
 `--rules` points `install` at another rules file (`--config` is an
 alias). `--dry-run` prints the planned actions of the sub-command without
 writing a file nor running `systemctl`/`loginctl`; the rules validation

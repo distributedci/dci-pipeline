@@ -48,7 +48,15 @@ EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
 # the transport in the file, and `set -o pipefail` keeps the exit status
 # of the consumer (ExecMainStatus), so a failure is still reported by
 # systemd. Rotation is a 10 MB size check done here (one .1 generation,
-# no logrotate dependency).
+# no logrotate dependency). The check runs only when this wrapper starts,
+# that is at unit start and at every restart, never while it runs: a
+# long-running healthy instance can grow past 10 MB, and the .1
+# generation then holds everything written up to the next start and is
+# overwritten by the next rotation (only one generation is kept). Restart
+# the unit (systemctl --user restart dci-github-stream@INSTANCE) to force
+# a rotation. Continuous size checking would need a writer in
+# dci-github-stream itself (--log-file plus a logging.handlers
+# .RotatingFileHandler), which is a deliberate non-goal here.
 ExecStart=/bin/bash -c 'if [ -r %h/.config/dci-pipeline/config ]; then set -a; . %h/.config/dci-pipeline/config; set +a; fi; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; logdir=%h/.local/state/log/dci-github-stream; mkdir -p "$${logdir}"; log="$${logdir}/%i.log"; if [ -f "$${log}" ] && [ "$$(wc -c < "$${log}")" -ge 10485760 ]; then mv -f "$${log}" "$${log}.1"; fi; { eval "$${DCI_GITHUB_STREAM_SOURCE}" | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml; } 2>&1 | tee -a "$${log}"'
 Restart=always
 RestartSec=10
