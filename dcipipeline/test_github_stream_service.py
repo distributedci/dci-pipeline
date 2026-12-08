@@ -118,6 +118,36 @@ esac
 exit 0
 """
 
+# systemctl whose unit is briefly active right after start and then keeps
+# dying: this is what a crash loop looks like on a real systemd, where the
+# application is active while it boots before it exits
+TRANSIENT_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$FAKE_LOG"
+cmd=""
+for arg in "$@"; do
+    case "$arg" in
+        --user|--quiet|--now) ;;
+        *) cmd="$arg"; break ;;
+    esac
+done
+case "$cmd" in
+    daemon-reload) exit 0 ;;
+    enable) touch "$FAKE_STATE/enabled"; exit 0 ;;
+    is-active)
+        n=0
+        [ -f "$FAKE_STATE/polls" ] && n=$(cat "$FAKE_STATE/polls")
+        n=$((n + 1))
+        echo "$n" > "$FAKE_STATE/polls"
+        if [ "$n" -le 1 ]; then echo inactive; exit 3; fi
+        if [ "$n" -le 3 ]; then echo active; exit 0; fi
+        echo activating
+        exit 3 ;;
+    is-enabled) echo disabled; exit 1 ;;
+    start|restart) exit 0 ;;
+esac
+exit 0
+"""
+
 GITHUB_STREAM = """#!/bin/sh
 echo "dci-github-stream $*" >> "$FAKE_LOG"
 exit "${FAKE_CHECK_RC:-0}"
@@ -192,6 +222,8 @@ def sandbox(tmp_path, monkeypatch):
     "prepare an isolated environment for the installer"
     box = Sandbox(tmp_path, monkeypatch)
     box.install_template()
+    # never wait between unit polls in the tests
+    monkeypatch.setattr(service, "POLL_INTERVAL", 0)
     return box
 
 
@@ -275,9 +307,26 @@ def test_install_fails_when_the_unit_dies_immediately(sandbox, monkeypatch, caps
         != 0
     )
     err = capsys.readouterr().err
-    assert "is not active after start" in err
+    assert "did not stay active after start" in err
     assert "logs" in err
     assert f"journalctl --user-unit {service.unit_name('github')}" in err
+
+
+def test_install_fails_when_the_unit_is_only_transiently_active(
+    sandbox, monkeypatch, capsys
+):
+    rules = sandbox.write_rules()
+    monkeypatch.setattr(service, "POLL_INTERVAL", 0)
+    (sandbox.bin / "systemctl").write_text(TRANSIENT_SYSTEMCTL, encoding="utf-8")
+    assert (
+        service.main(
+            ["prog", "install", "--source", SOURCE, "--linger", "--rules", str(rules)]
+        )
+        != 0
+    )
+    err = capsys.readouterr().err
+    assert "did not stay active after start" in err
+    assert "logs" in err
 
 
 def test_install_rejects_an_invalid_configuration_without_side_effects(
@@ -910,21 +959,41 @@ def test_wait_for_active_requires_the_unit_to_be_active(sandbox, monkeypatch):
             {"active": False, "state": "activating"},
             {"active": False, "state": "auto-restart"},
             {"active": True, "state": "active"},
+            {"active": True, "state": "active"},
+            {"active": True, "state": "active"},
         ]
     )
     monkeypatch.setattr(service, "service_state", lambda instance: next(states))
     monkeypatch.setattr(service, "POLL_INTERVAL", 0)
     state = service.wait_for_active("github")
-    # the poll keeps going while systemd is (re)starting the unit, and
-    # returns as soon as it is active
+    # the poll keeps going while systemd is (re)starting the unit, and only
+    # accepts it after several consecutive active polls
     assert state["active"] is True
+    assert state["stable"] is True
     assert service.unit_failed(state) is False
-    # only an active unit counts as a success at the end of the window:
-    # with Restart=always a crash-looping unit stays activating
+    # only an active unit that stayed active counts as a success:
+    # with Restart=always a crash-looping unit is activating (auto-restart),
+    # and is briefly active right after start
+    assert service.unit_failed({"active": True, "stable": False}) is True
     assert service.unit_failed({"active": False, "state": "activating"}) is True
     assert service.unit_failed({"active": False, "state": "auto-restart"}) is True
     assert service.unit_failed({"active": False, "state": "failed"}) is True
     assert service.unit_failed({"active": False, "state": "inactive"}) is True
+
+
+def test_wait_for_active_rejects_a_transiently_active_unit(sandbox, monkeypatch):
+    states = iter(
+        [{"active": True, "state": "active"}, {"active": True, "state": "active"}]
+        + [{"active": False, "state": "activating"}] * 30
+    )
+    monkeypatch.setattr(service, "service_state", lambda instance: next(states))
+    monkeypatch.setattr(service, "service_restarts", lambda instance: 0)
+    monkeypatch.setattr(service, "POLL_INTERVAL", 0)
+    state = service.wait_for_active("github")
+    # a unit that is active while it boots and then dies has not started
+    assert state["active"] is False
+    assert state["stable"] is False
+    assert service.unit_failed(state) is True
 
 
 def test_wait_for_active_reports_a_crash_loop_before_the_window_ends(

@@ -876,9 +876,12 @@ falls back to `~/.config/dci-pipeline/<instance>-stream.yml`, which keeps
 the older environment files working. The installer never uses `sudo` and
 never restarts a running unit unless `--restart` is given. After a
 `start`/`restart` it polls the unit for up to about 20 seconds (longer
-than the 10 s restart delay): a unit that ends up failed or inactive makes
-`install` fail with the `logs` and `journalctl` commands to run, instead
-of reporting a success.
+than the 10 s restart delay) and requires it to be active for a few
+consecutive polls, because a dying unit is briefly active while it boots. A
+unit that is not active when the window ends (including one still
+`activating (auto-restart)` because it keeps dying) makes `install` fail
+with the `logs` and `journalctl` commands to run, instead of reporting a
+success.
 
 Every sub-command accepts the global `--dry-run` option: it prints the
 planned actions (environment file path, transport and rules path, unit

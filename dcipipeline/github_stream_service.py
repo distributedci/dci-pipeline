@@ -110,6 +110,9 @@ UNIT_DIRS = (
 EXIT_CONFIG = 78
 # delay between two polls of the unit state after a start/restart
 POLL_INTERVAL = 1.0
+# consecutive active polls required before a start is considered successful:
+# right after start a dying unit is briefly active before it exits
+STABLE_POLLS = 3
 
 
 class InstallerError(Exception):
@@ -372,39 +375,48 @@ def service_restarts(instance):
 
 
 def wait_for_active(instance, attempts=20):
-    """poll the unit state until it is active, return its last known state
+    """poll the unit state until it is active and stays active
 
     The default window (~19 s at POLL_INTERVAL) is longer than
     RestartSec=10, so a unit that systemd is (re)starting gets the time to
-    settle: activating and auto-restart keep the poll going. The restart
-    counter is compared with the first poll, so a unit that systemd had to
-    restart while it never became active is reported as soon as possible
-    instead of after the whole window. A unit that is not active at the end
-    of the window, or that keeps restarting without becoming active, has
-    failed to start.
+    settle: activating and auto-restart keep the poll going. A single
+    `active` observation is not enough: right after start a unit that is
+    about to die is briefly `active` while the application boots, so the
+    start is only accepted after STABLE_POLLS consecutive active polls. The
+    restart counter is compared with the first poll, so a unit that systemd
+    had to restart while it never became active is reported as soon as
+    possible instead of after the whole window. The returned state carries
+    `stable`, true only when the unit was active for STABLE_POLLS polls.
     """
     state = service_state(instance)
     restarts = service_restarts(instance)
     state["restarts"] = restarts
+    stable = 0
     for _ in range(max(1, attempts) - 1):
         if state["active"]:
-            break
-        if state["restarts"] > restarts:
-            break
+            stable += 1
+            if stable >= STABLE_POLLS:
+                break
+        else:
+            stable = 0
+            if state["restarts"] > restarts:
+                break
         time.sleep(POLL_INTERVAL)
         state = service_state(instance)
         state["restarts"] = service_restarts(instance)
+    state["stable"] = stable >= STABLE_POLLS
     return state
 
 
 def unit_failed(state):
     """return True when the unit failed to start
 
-    A unit that is not `active` at the end of the wait window has failed to
-    start; with `Restart=always` a crash-looping unit is `activating
-    (auto-restart)`, never `failed`.
+    A unit that is not `active`, or that was only transiently active, has
+    failed to start: with `Restart=always` a crash-looping unit is
+    `activating (auto-restart)` most of the time and may briefly report
+    `active` right after start.
     """
-    return not state["active"]
+    return not state["active"] or not state.get("stable", False)
 
 
 def read_last_line(path):
@@ -718,7 +730,7 @@ def command_install(args):
         state = wait_for_active(instance)
         if unit_failed(state):
             raise InstallerError(
-                f"{unit} is not active after start ({state['state']}): run "
+                f"{unit} did not stay active after start ({state['state']}): run "
                 f"'{PROG} --instance {instance} logs' or "
                 f"'journalctl --user-unit {unit}'"
             )
