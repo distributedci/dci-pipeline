@@ -356,27 +356,55 @@ def rotated_log_file(instance):
     return path.with_name(path.name + ".1")
 
 
+def service_restarts(instance):
+    """return how many times systemd restarted the unit, 0 when unknown
+
+    NRestarts is only a fast path to detect a crash loop. A container or an
+    older systemd may not expose it, so an unavailable or unparsable
+    property reads as 0 and the `active` requirement of unit_failed()
+    stays the only hard condition.
+    """
+    result = systemctl("show", "-p", "NRestarts", "--value", unit_name(instance))
+    try:
+        return int(result.stdout.strip())
+    except (TypeError, ValueError):
+        return 0
+
+
 def wait_for_active(instance, attempts=20):
     """poll the unit state until it is active, return its last known state
 
     The default window (~19 s at POLL_INTERVAL) is longer than
-    RestartSec=10, so a unit that systemd is (re)starting is not mistaken
-    for a failure: activating and auto-restart keep the poll going. Only a
-    unit that ends up failed or inactive is reported, so install can fail
-    loudly instead of claiming success.
+    RestartSec=10, so a unit that systemd is (re)starting gets the time to
+    settle: activating and auto-restart keep the poll going. The restart
+    counter is compared with the first poll, so a unit that systemd had to
+    restart while it never became active is reported as soon as possible
+    instead of after the whole window. A unit that is not active at the end
+    of the window, or that keeps restarting without becoming active, has
+    failed to start.
     """
     state = service_state(instance)
+    restarts = service_restarts(instance)
+    state["restarts"] = restarts
     for _ in range(max(1, attempts) - 1):
         if state["active"]:
             break
+        if state["restarts"] > restarts:
+            break
         time.sleep(POLL_INTERVAL)
         state = service_state(instance)
+        state["restarts"] = service_restarts(instance)
     return state
 
 
 def unit_failed(state):
-    "return True when the unit ended up failed or inactive after a start"
-    return not state["active"] and state["state"] in ("failed", "inactive")
+    """return True when the unit failed to start
+
+    A unit that is not `active` at the end of the wait window has failed to
+    start; with `Restart=always` a crash-looping unit is `activating
+    (auto-restart)`, never `failed`.
+    """
+    return not state["active"]
 
 
 def read_last_line(path):

@@ -99,7 +99,8 @@ echo "dci-github-stream@github: waiting for events"
 exit 0
 """
 
-# systemctl that accepts start but reports the unit as failed afterwards
+# systemctl that accepts start but reports the unit as activating afterwards:
+# with Restart=always a crash-looping unit is activating (auto-restart)
 DYING_SYSTEMCTL = """#!/bin/sh
 echo "systemctl $*" >> "$FAKE_LOG"
 cmd=""
@@ -110,7 +111,7 @@ for arg in "$@"; do
     esac
 done
 case "$cmd" in
-    is-active) echo failed; exit 3 ;;
+    is-active) echo activating; exit 3 ;;
     is-enabled) echo enabled; exit 0 ;;
     start|restart) exit 0 ;;
 esac
@@ -903,7 +904,7 @@ def test_unit_sends_the_transport_stderr_to_the_log_file(sandbox):
     assert "transport-broke" in stream_log()
 
 
-def test_wait_for_active_keeps_polling_while_activating(sandbox, monkeypatch):
+def test_wait_for_active_requires_the_unit_to_be_active(sandbox, monkeypatch):
     states = iter(
         [
             {"active": False, "state": "activating"},
@@ -914,11 +915,46 @@ def test_wait_for_active_keeps_polling_while_activating(sandbox, monkeypatch):
     monkeypatch.setattr(service, "service_state", lambda instance: next(states))
     monkeypatch.setattr(service, "POLL_INTERVAL", 0)
     state = service.wait_for_active("github")
+    # the poll keeps going while systemd is (re)starting the unit, and
+    # returns as soon as it is active
     assert state["active"] is True
-    # an activating/auto-restart unit is not a failure at the end of the poll
-    assert service.unit_failed({"active": False, "state": "activating"}) is False
-    assert service.unit_failed({"active": False, "state": "auto-restart"}) is False
+    assert service.unit_failed(state) is False
+    # only an active unit counts as a success at the end of the window:
+    # with Restart=always a crash-looping unit stays activating
+    assert service.unit_failed({"active": False, "state": "activating"}) is True
+    assert service.unit_failed({"active": False, "state": "auto-restart"}) is True
     assert service.unit_failed({"active": False, "state": "failed"}) is True
+    assert service.unit_failed({"active": False, "state": "inactive"}) is True
+
+
+def test_wait_for_active_reports_a_crash_loop_before_the_window_ends(
+    sandbox, monkeypatch
+):
+    polls = []
+
+    def fake_state(instance):
+        polls.append(1)
+        return {"active": False, "state": "activating"}
+
+    restarts = iter([0, 0, 3])
+    monkeypatch.setattr(service, "service_state", fake_state)
+    monkeypatch.setattr(service, "service_restarts", lambda instance: next(restarts))
+    monkeypatch.setattr(service, "POLL_INTERVAL", 0)
+    state = service.wait_for_active("github")
+    assert state["restarts"] == 3
+    # a unit that systemd had to restart and that never became active has
+    # failed to start, so install fails without waiting the full window
+    assert service.unit_failed(state) is True
+    assert len(polls) == 3
+
+
+def test_service_restarts_is_zero_when_the_property_is_unavailable(
+    sandbox, monkeypatch
+):
+    (sandbox.bin / "systemctl").write_text(
+        '#!/bin/sh\necho "unknown property NRestarts" >&2\nexit 1\n', encoding="utf-8"
+    )
+    assert service.service_restarts("github") == 0
 
 
 def test_relative_rules_are_recorded_and_reported_resolved(

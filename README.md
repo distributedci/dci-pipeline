@@ -928,12 +928,17 @@ and rotates that file itself (`--log-file` plus a
 instance never grows without bound. `.1`/`.2`/`.3` are written while the
 service runs, without a restart. The transport's own standard error is
 appended to the same file (`2>>`), so a transport crash message is kept
-too; after a rotation the shell-owned stderr descriptor keeps writing to
-the previous generation, so those transport lines continue in
-`<instance>.log.1` (still user-readable, and `status`/`logs` fall back to
-it). `logs` and `logs --follow` survive a rotation: `tail -F` re-opens
-the file by name, and when the active file is missing or empty (right
-after a rotation) `logs` without `--follow` reads the first generation.
+too. That descriptor is opened by the shell before the application starts
+and keeps the pre-rotation inode, so after a rotation the transport's
+standard error does not follow the active file: it walks through
+`<instance>.log.1`, then `.2`, then `.3` across successive rotations and
+is discarded on the fourth, while the application's own records always
+stay in the active `<instance>.log`. `status` and `logs` only fall back to
+`.1`, so a transport line that already moved to a later generation is only
+visible in the file itself. `logs` and `logs --follow` survive a rotation:
+`tail -F` re-opens the file by name, and when the active file is missing
+or empty (right after a rotation) `logs` without `--follow` reads the
+first generation.
 
 journald stays a second sink: the application's logging `StreamHandler`
 writes to standard error, and journald captures both streams, kept tagged

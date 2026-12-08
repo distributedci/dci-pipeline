@@ -52,9 +52,11 @@ EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
 # with 2>>, because the shell opens that redirection before the
 # application creates the directory, which is why the body starts with
 # mkdir -p. After a rotation the shell-owned stderr descriptor keeps
-# writing to the old inode, so transport stderr lines continue in
-# <log>.1: the file stays user-readable and `status`/`logs` already fall
-# back to .1. The file is needed because on systemd 239 (EL8) the user
+# writing to the old inode, so transport stderr lines walk through
+# <log>.1, then <log>.2, then <log>.3 across successive rotations and are
+# discarded on the fourth, while the application's own records stay in
+# the active <log>: the file stays user-readable and `status`/`logs` fall
+# back to .1 only. The file is needed because on systemd 239 (EL8) the user
 # journal is kept in volatile storage under /run/log/journal, which only
 # root can read: `journalctl --user -u` fails for the owning user, so
 # journald alone is not usable for them. `set -o pipefail` keeps the exit
