@@ -24,7 +24,7 @@ readme = open(os.path.join(root_dir, "README.md")).read()
 
 setuptools.setup(
     name="dci-pipeline",
-    version="0.18.0",  # keep in sync with dci-pipeline.spec and Dockerfile
+    version="0.19.0",  # keep in sync with dci-pipeline.spec and Dockerfile
     packages=setuptools.find_packages(exclude=("tests")),
     author="Distributed CI team",
     author_email="distributed-ci@redhat.com",
@@ -45,6 +45,7 @@ setuptools.setup(
             "dci-pipeline=dcipipeline.main:main",
             "dci-auto-launch=dcipipeline.auto:main",
             "dci-github-stream=dcipipeline.github_stream:main",
+            "dci-install-github-stream-service=dcipipeline.github_stream_service:main",
             "dci-rebuild-pipeline=dcipipeline.rebuild_pipeline:main",
             "dci-diff-pipeline=dcipipeline.diff_pipeline:main",
             "dci-queue=dciqueue.main:main",
