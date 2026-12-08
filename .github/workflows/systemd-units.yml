@@ -1,0 +1,173 @@
+---
+name: Systemd user units
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened]
+  push:
+    branches:
+      - main
+
+jobs:
+  verify:
+    name: Verify the systemd user unit template
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Verify the unit parses
+        run: |
+          XDG_RUNTIME_DIR=$(mktemp -d) \
+            systemd-analyze verify --user systemd/dci-github-stream@.service
+
+      - name: Check there is no hardcoded home directory
+        run: |
+          if grep -n '/home' systemd/dci-github-stream@.service; then
+            echo "::error::the unit template must not hardcode a home directory"
+            exit 1
+          fi
+
+      - name: Check the unit is enabled by default.target
+        run: |
+          grep -q '^WantedBy=default.target$' systemd/dci-github-stream@.service
+
+      - name: Check the unit restart and environment settings
+        run: |
+          unit=systemd/dci-github-stream@.service
+          for expected in \
+            'StartLimitIntervalSec=' \
+            'StartLimitBurst=' \
+            'WorkingDirectory=%h' \
+            'EnvironmentFile=-%h'; do
+            if ! grep -q "^$expected" "$unit"; then
+              echo "::error::$unit is missing a line starting with $expected"
+              exit 1
+            fi
+          done
+          if grep -q 'network-online.target' "$unit"; then
+            echo "::error::$unit must not rely on network-online.target in the user manager"
+            exit 1
+          fi
+
+      - name: Check the unit evaluates the transport and hands the log file to the writer
+        run: |
+          unit=systemd/dci-github-stream@.service
+          for expected in \
+            'eval "$${DCI_GITHUB_STREAM_SOURCE}"' \
+            '. %h/.config/dci-pipeline/config' \
+            '--log-file' \
+            '$${DCI_GITHUB_STREAM_RULES:-' \
+            '2>>%h/.local/state/log/dci-github-stream' \
+            '%h/.local/state/log/dci-github-stream'; do
+            if ! grep -qF -- "$expected" "$unit"; then
+              echo "::error::$unit is missing $expected"
+              exit 1
+            fi
+          done
+          # the application owns the log file and rotates it on every write,
+          # so the wrapper must not tee or rotate it itself
+          if grep -qF -- 'tee' "$unit"; then
+            echo "::error::$unit must not tee the output into the log file"
+            exit 1
+          fi
+
+      - name: Check the unit avoids the systemd 239 breakage
+        run: |
+          unit=systemd/dci-github-stream@.service
+          # LogsDirectory= + StandardOutput=append: opens stdout before the
+          # directory is created on systemd 239, which turns the unit into a
+          # failure (ExecMainStatus=209) instead of writing the log.
+          for rejected in 'LogsDirectory=' 'StandardOutput=append:'; do
+            if grep -qF -- "$rejected" "$unit"; then
+              echo "::error::$unit must not use $rejected"
+              exit 1
+            fi
+          done
+
+  el8-python36:
+    name: Import and entry point smoke test on EL8 / Python 3.6
+    runs-on: ubuntu-latest
+    container: rockylinux:8
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install the Python 3.6 runtime dependencies
+        run: |
+          # python3-dataclasses is only packaged in EPEL8
+          dnf install -y epel-release
+          dnf install -y \
+            python36 \
+            python3-setuptools \
+            python3-PyYAML \
+            python3-dataclasses
+
+      - name: Import the modules and run the entry points
+        run: |
+          python3.6 -c 'import sys; assert sys.version_info[:2] == (3, 6), sys.version'
+          python3.6 setup.py install
+          python3.6 -c 'import dcipipeline.github_stream, dcipipeline.github_stream_service'
+          dci-github-stream --help > /dev/null
+          dci-install-github-stream-service --help > /dev/null
+
+  packaging:
+    name: Verify the RPM spec and packaging
+    runs-on: ubuntu-latest
+    container: fedora:latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6.0.2
+
+      - name: Install rpm-build and the spec macros
+        run: dnf install -y rpm-build systemd-rpm-macros python3-devel
+
+      - name: Verify the spec expands and ships the new files
+        run: |
+          if ! rpmspec -P dci-pipeline.spec > /tmp/spec.txt 2>/tmp/spec.err; then
+            echo "::error::rpmspec -P dci-pipeline.spec failed"
+            while IFS= read -r line; do
+              echo "::error::rpmspec: $line"
+            done < /tmp/spec.err
+            exit 1
+          fi
+          # Query the source package version; fall back to querying every
+          # (sub)package and keeping the unique versions when the rpmspec
+          # version does not support --srpm.
+          versions=$(rpmspec -q --srpm --qf '%{VERSION}\n' dci-pipeline.spec 2>/dev/null | sed '/^$/d' | sort -u)
+          if [ -z "$versions" ]; then
+            versions=$(rpmspec -q --qf '%{VERSION}\n' dci-pipeline.spec | sed '/^$/d' | sort -u)
+          fi
+          setup_version=$(sed -n 's/^ *version="\([^"]*\)".*/\1/p' setup.py)
+          echo "spec versions:  ${versions}"
+          echo "setup version:  ${setup_version}"
+          if [ -z "$setup_version" ]; then
+            echo "::error::cannot read the version from setup.py"
+            exit 1
+          fi
+          if [ "$(printf '%s\n' "$versions" | wc -l)" -ne 1 ]; then
+            echo "::error::dci-pipeline.spec does not report a single version: ${versions}"
+            exit 1
+          fi
+          spec_version="$versions"
+          if [ "$spec_version" != "$setup_version" ]; then
+            echo "::error::dci-pipeline.spec says $spec_version but setup.py says $setup_version"
+            exit 1
+          fi
+          userunitdir=$(rpm --eval '%{_userunitdir}')
+          bindir=$(rpm --eval '%{_bindir}')
+          check_artifact() {
+            for artifact in "$1" "$2"; do
+              if grep -qF -- "$artifact" /tmp/spec.txt; then
+                return 0
+              fi
+            done
+            echo "::error::$3 is not installed by dci-pipeline.spec"
+            grep -n 'github-stream' /tmp/spec.txt || true
+            return 1
+          }
+          check_artifact \
+            '%{_userunitdir}/dci-github-stream@.service' \
+            "${userunitdir}/dci-github-stream@.service" \
+            'dci-github-stream@.service'
+          check_artifact \
+            '%{_bindir}/dci-install-github-stream-service' \
+            "${bindir}/dci-install-github-stream-service" \
+            'dci-install-github-stream-service'

@@ -1,0 +1,72 @@
+#
+# Copyright (C) 2026 Red Hat, Inc.
+#
+# Licensed under the Apache License, Version 2.0 (the "License"); you may
+# not use this file except in compliance with the License. You may obtain
+# a copy of the License at
+#
+#      http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS, WITHOUT
+# WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
+# License for the specific language governing permissions and limitations
+# under the License.
+
+[Unit]
+Description=DCI GitHub stream (%i)
+Documentation=https://github.com/distributedci/dci-pipeline
+StartLimitIntervalSec=300
+StartLimitBurst=5
+
+[Service]
+Type=simple
+WorkingDirectory=%h
+SyslogIdentifier=dci-github-stream-%i
+EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
+# The environment file provides the transport command as
+# DCI_GITHUB_STREAM_SOURCE and, when the installer recorded one, the rules
+# file as DCI_GITHUB_STREAM_RULES. The transport command is evaluated by
+# bash (not merely expanded) so that quoting, pipes and redirections are
+# honoured. The central ~/.config/dci-pipeline/config file is sourced when
+# readable first, so the transport can reference variables like
+# $MQTT_TOKEN. The value is only ever written by the installer into a 0600
+# file under $HOME, which is why evaluating it is acceptable. $$ keeps the
+# expansion to bash.
+# The rules path defaults to %h/.config/dci-pipeline/%i-stream.yml so an
+# older environment file that only carries DCI_GITHUB_STREAM_SOURCE keeps
+# working.
+# Exit status 78 is reported by systemd as a configuration error and is
+# excluded from the restart policy, so a missing transport is a loud
+# failed unit instead of a silent active one.
+#
+# Log sink: dci-github-stream writes the application log records to a
+# user-owned file (%h/.local/state/log/dci-github-stream/%i.log) with
+# --log-file and rotates them itself
+# (logging.handlers.RotatingFileHandler): past 10 MB it renames the file
+# to <log>.1 and keeps three generations, whether the unit just started or
+# has been running for months. The application's logging StreamHandler
+# writes to stderr, and journald captures both standard output and
+# standard error (tagged by SyslogIdentifier=), so journald stays the
+# second sink. The transport's own stderr is appended to the same file
+# with 2>>, because the shell opens that redirection before the
+# application creates the directory, which is why the body starts with
+# mkdir -p. After a rotation the shell-owned stderr descriptor keeps
+# writing to the old inode, so transport stderr lines walk through
+# <log>.1, then <log>.2, then <log>.3 across successive rotations and are
+# discarded on the fourth, while the application's own records stay in
+# the active <log>: the file stays user-readable and `status`/`logs` fall
+# back to .1 only. The file is needed because on systemd 239 (EL8) the user
+# journal is kept in volatile storage under /run/log/journal, which only
+# root can read: `journalctl --user -u` fails for the owning user, so
+# journald alone is not usable for them. `set -o pipefail` keeps the exit
+# status of the consumer (ExecMainStatus), so a failure is still reported
+# by systemd.
+ExecStart=/bin/bash -c 'mkdir -p %h/.local/state/log/dci-github-stream; set -a; test -r %h/.config/dci-pipeline/config && . %h/.config/dci-pipeline/config; set +a; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; eval "$${DCI_GITHUB_STREAM_SOURCE}" 2>>%h/.local/state/log/dci-github-stream/%i.log | exec dci-github-stream --config "$${DCI_GITHUB_STREAM_RULES:-%h/.config/dci-pipeline/%i-stream.yml}" --log-file %h/.local/state/log/dci-github-stream/%i.log'
+Restart=always
+RestartSec=10
+RestartPreventExitStatus=78
+TimeoutStopSec=20
+
+[Install]
+WantedBy=default.target
