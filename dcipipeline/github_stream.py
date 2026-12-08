@@ -1614,13 +1614,20 @@ def main(argv=None):
     if args.check_config:
         return check_config(args.config)
     client = GitHubClient(dry_run=args.dry_run)
-    process_stream(
-        args.infile,
-        args.config,
-        client,
-        CommandRunner(dry_run=args.dry_run),
-        AuthResolver(client),
-    )
+    try:
+        process_stream(
+            args.infile,
+            args.config,
+            client,
+            CommandRunner(dry_run=args.dry_run),
+            AuthResolver(client),
+        )
+    except BaseException:
+        # report uncaught errors through the logger so that the traceback
+        # reaches the RotatingFileHandler (--log-file) instead of only the
+        # interpreter's stderr, which the unit redirects to the same file
+        LOG.exception("uncaught error while processing the stream")
+        raise
     return 0
 
 

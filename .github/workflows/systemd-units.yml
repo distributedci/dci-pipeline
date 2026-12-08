@@ -57,15 +57,16 @@ jobs:
             '. %h/.config/dci-pipeline/config' \
             '--log-file' \
             '$${DCI_GITHUB_STREAM_RULES:-' \
+            '2>>%h/.local/state/log/dci-github-stream' \
             '%h/.local/state/log/dci-github-stream'; do
-            if ! grep -qF "$expected" "$unit"; then
+            if ! grep -qF -- "$expected" "$unit"; then
               echo "::error::$unit is missing $expected"
               exit 1
             fi
           done
           # the application owns the log file and rotates it on every write,
           # so the wrapper must not tee or rotate it itself
-          if grep -qF 'tee' "$unit"; then
+          if grep -qF -- 'tee' "$unit"; then
             echo "::error::$unit must not tee the output into the log file"
             exit 1
           fi
@@ -77,7 +78,7 @@ jobs:
           # directory is created on systemd 239, which turns the unit into a
           # failure (ExecMainStatus=209) instead of writing the log.
           for rejected in 'LogsDirectory=' 'StandardOutput=append:'; do
-            if grep -qF "$rejected" "$unit"; then
+            if grep -qF -- "$rejected" "$unit"; then
               echo "::error::$unit must not use $rejected"
               exit 1
             fi
@@ -107,7 +108,6 @@ jobs:
           python3.6 -c 'import dcipipeline.github_stream, dcipipeline.github_stream_service'
           dci-github-stream --help > /dev/null
           dci-install-github-stream-service --help > /dev/null
-          bash tools/dci-install-github-stream-service --help > /dev/null
 
   packaging:
     name: Verify the RPM spec and packaging
@@ -155,7 +155,7 @@ jobs:
           bindir=$(rpm --eval '%{_bindir}')
           check_artifact() {
             for artifact in "$1" "$2"; do
-              if grep -qF "$artifact" /tmp/spec.txt; then
+              if grep -qF -- "$artifact" /tmp/spec.txt; then
                 return 0
               fi
             done

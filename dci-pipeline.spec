@@ -79,7 +79,6 @@ for hook in commit-msg post-rewrite pre-commit; do
     install -m 754 hooks/$hook %{buildroot}%{_datadir}/%{name}/hooks/$hook
 done
 install -m 755 tools/dci-install-git-hooks %{buildroot}%{_bindir}/dci-install-git-hooks
-install -m 755 tools/dci-install-github-stream-service %{buildroot}%{_bindir}/dci-install-github-stream-service
 install -m 755 tools/dci-pipeline-schedule %{buildroot}%{_bindir}/dci-pipeline-schedule
 install -m 755 tools/dci-pipeline-schedule %{buildroot}%{_bindir}/dci-pipeline-schedule-podman
 install -m 755 tools/dci-pipeline-check %{buildroot}%{_bindir}/dci-pipeline-check

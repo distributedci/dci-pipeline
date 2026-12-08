@@ -875,9 +875,10 @@ When the environment file has no `DCI_GITHUB_STREAM_RULES` line, the unit
 falls back to `~/.config/dci-pipeline/<instance>-stream.yml`, which keeps
 the older environment files working. The installer never uses `sudo` and
 never restarts a running unit unless `--restart` is given. After a
-`start`/`restart` it polls the unit for a few seconds: a unit that dies
-immediately makes `install` fail with the `logs` and `journalctl`
-commands to run, instead of reporting a success.
+`start`/`restart` it polls the unit for up to about 20 seconds (longer
+than the 10 s restart delay): a unit that ends up failed or inactive makes
+`install` fail with the `logs` and `journalctl` commands to run, instead
+of reporting a success.
 
 Every sub-command accepts the global `--dry-run` option: it prints the
 planned actions (environment file path, transport and rules path, unit
@@ -907,12 +908,12 @@ rules and environment file paths, log file, transport, last log line)
 and exits non-zero when the unit is not active or linger is off.
 `uninstall` disables and stops the unit but keeps both data files.
 
-The output of the unit is written to a file owned by the user running the
-service and the file is the one to read: on systemd 239 (EL8) the user
-journal lives in volatile storage under `/run/log/journal`, which only
-root can read, so `journalctl --user -u dci-github-stream@<instance>`
-returns nothing for the owning user. `logs` prints the tail of
-`~/.local/state/log/dci-github-stream/<instance>.log`:
+`dci-github-stream` writes the application log records to a file owned by
+the user running the service and that file is the one to read: on systemd
+239 (EL8) the user journal lives in volatile storage under
+`/run/log/journal`, which only root can read, so `journalctl --user -u
+dci-github-stream@<instance>` returns nothing for the owning user. `logs`
+prints the tail of `~/.local/state/log/dci-github-stream/<instance>.log`:
 
 ```ShellSession
 $ dci-install-github-stream-service logs -f
@@ -925,13 +926,18 @@ and rotates that file itself (`--log-file` plus a
 `logging.handlers.RotatingFileHandler`): past 10 MB it renames it to
 `<instance>.log.1` and keeps three generations, so a long-running
 instance never grows without bound. `.1`/`.2`/`.3` are written while the
-service runs, without a restart. `logs` and `logs --follow` survive a
-rotation: `tail -F` re-opens the file by name, and when the active file is
-missing or empty (right after a rotation) `logs` reads the first
-generation.
+service runs, without a restart. The transport's own standard error is
+appended to the same file (`2>>`), so a transport crash message is kept
+too; after a rotation the shell-owned stderr descriptor keeps writing to
+the previous generation, so those transport lines continue in
+`<instance>.log.1` (still user-readable, and `status`/`logs` fall back to
+it). `logs` and `logs --follow` survive a rotation: `tail -F` re-opens
+the file by name, and when the active file is missing or empty (right
+after a rotation) `logs` without `--follow` reads the first generation.
 
-journald stays a second sink: `dci-github-stream` keeps writing to its
-standard output, and `SyslogIdentifier=` keeps the entries tagged. On
+journald stays a second sink: the application's logging `StreamHandler`
+writes to standard error, and journald captures both streams, kept tagged
+by `SyslogIdentifier=`. On
 systemd 239, splitting the journal by user requires persistent storage
 (`Storage=persistent` in `journald.conf`) and root rights, so reading the
 second copy means:
@@ -1991,7 +1997,8 @@ The instance name defaults to `github`. It selects the unit instance
 (`dci-github-stream@<instance>.service`) and the two data files
 `~/.config/dci-pipeline/<instance>-stream.yml` (rules) and
 `~/.config/dci-pipeline/<instance>-stream` (transport environment file).
-The unit also writes `~/.local/state/log/dci-github-stream/<instance>.log`,
+`dci-github-stream` also writes
+`~/.local/state/log/dci-github-stream/<instance>.log`,
 which `status` (as `log file:` and the `log_file` key of `--json`) and
 `logs` report. `logs --lines N` prints the last N lines (20 by default)
 and `logs --follow` streams new ones with `tail -F` (it re-opens the file

@@ -14,9 +14,11 @@
 # License for the specific language governing permissions and limitations
 # under the License.
 
-# Thin wrapper around the dcipipeline.github_stream_service module, so that
-# the installer is a regular command of the dci-pipeline package while the
-# logic stays testable from the unit test suite.
+# Development shim around the dcipipeline.github_stream_service module, so
+# the installer can be run from a source checkout while the packaged command
+# comes from the setup.py console_script (the RPM does not install this
+# file). The logic stays in the module so it is testable from the unit test
+# suite.
 
 set -e
 

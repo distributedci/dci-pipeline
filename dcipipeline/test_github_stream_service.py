@@ -738,11 +738,11 @@ def test_unit_transport_tolerates_a_missing_or_unreadable_central_config(
 def test_unit_exit_status_survives_the_pipe(sandbox):
     # pipefail keeps the exit status of the transport through the pipe, so a
     # failing transport is still reported by systemd (ExecMainStatus); its
-    # standard error goes to journald, the second sink
+    # standard error is appended to the user-owned log file
     source = "sh -c 'echo boom >&2; exit 3'"
     result, _ = capture_stream_transport(sandbox, source)
     assert result.returncode == 3
-    assert "boom" in result.stderr
+    assert "boom" in stream_log()
     assert "stream done" in result.stdout
 
 
@@ -873,6 +873,104 @@ def test_status_never_prints_the_expanded_secret(sandbox, capsys):
     as_json = capsys.readouterr().out
     assert "s3cret-token" not in as_json
     assert "$MQTT_TOKEN" in as_json
+
+
+def test_logs_follow_targets_the_live_file_when_the_rotated_one_exists(sandbox):
+    # --follow always follows the live file, even when the rotated .1
+    # generation exists: tail -F re-opens it by name across a rotation
+    path = service.log_file("github")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text("", encoding="utf-8")
+    service.rotated_log_file("github").write_text("old\n", encoding="utf-8")
+    tail = sandbox.bin / "tail"
+    tail.write_text('#!/bin/sh\necho "tail $*" >> "$FAKE_LOG"\n', encoding="utf-8")
+    tail.chmod(0o755)
+    assert service.main(["prog", "logs", "--follow"]) == 0
+    assert sandbox.calls_with("tail ") == [f"tail -n 20 -F {path}"]
+
+
+def test_unit_sends_the_transport_stderr_to_the_log_file(sandbox):
+    unit = (ROOT / "systemd" / service.UNIT_TEMPLATE).read_text(encoding="utf-8")
+    # the shell opens the redirect before the application creates the
+    # directory, so the body has to bootstrap it first
+    assert "mkdir -p %h/.local/state/log/dci-github-stream" in unit
+    assert "2>>%h/.local/state/log/dci-github-stream/%i.log" in unit
+    assert "tee" not in unit
+    source = "sh -c 'echo transport-broke >&2; echo event'"
+    result, data = capture_stream_transport(sandbox, source)
+    assert result.returncode == 0, result.stderr
+    assert data == "event\n"
+    assert "transport-broke" in stream_log()
+
+
+def test_wait_for_active_keeps_polling_while_activating(sandbox, monkeypatch):
+    states = iter(
+        [
+            {"active": False, "state": "activating"},
+            {"active": False, "state": "auto-restart"},
+            {"active": True, "state": "active"},
+        ]
+    )
+    monkeypatch.setattr(service, "service_state", lambda instance: next(states))
+    monkeypatch.setattr(service, "POLL_INTERVAL", 0)
+    state = service.wait_for_active("github")
+    assert state["active"] is True
+    # an activating/auto-restart unit is not a failure at the end of the poll
+    assert service.unit_failed({"active": False, "state": "activating"}) is False
+    assert service.unit_failed({"active": False, "state": "auto-restart"}) is False
+    assert service.unit_failed({"active": False, "state": "failed"}) is True
+
+
+def test_relative_rules_are_recorded_and_reported_resolved(
+    sandbox, capsys, monkeypatch
+):
+    workdir = sandbox.root / "work"
+    workdir.mkdir()
+    (workdir / "alt.yml").write_text(RULES, encoding="utf-8")
+    monkeypatch.chdir(workdir)
+    assert (
+        service.main(
+            [
+                "prog",
+                "install",
+                "--source",
+                SOURCE,
+                "--linger",
+                "--rules",
+                "alt.yml",
+            ]
+        )
+        == 0
+    )
+    resolved = (workdir / "alt.yml").resolve()
+    content = service.env_file("github").read_text(encoding="utf-8")
+    assert f"{service.RULES_VAR}={shlex.quote(str(resolved))}" in content
+    capsys.readouterr()
+    assert service.main(["prog", "status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["rules"] == str(resolved)
+    assert status["rules_exists"] is True
+
+
+def test_install_without_rules_keeps_the_recorded_rules(sandbox, capsys):
+    sandbox.write_rules()
+    alt = sandbox.root / "alt.yml"
+    alt.write_text(RULES, encoding="utf-8")
+    resolved = alt.resolve()
+    assert (
+        service.main(
+            ["prog", "install", "--source", SOURCE, "--linger", "--rules", str(alt)]
+        )
+        == 0
+    )
+    assert service.read_rules(service.env_file("github")) == str(resolved)
+    capsys.readouterr()
+    # a plain install --source must not fall back to <instance>-stream.yml
+    # and forget the rules path the previous install recorded
+    assert service.main(["prog", "install", "--source", SOURCE, "--linger"]) == 0
+    assert service.read_rules(service.env_file("github")) == str(resolved)
+    out = capsys.readouterr().out
+    assert f"rules:          {resolved}" in out
 
 
 # test_github_stream_service.py ends here

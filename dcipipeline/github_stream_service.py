@@ -40,13 +40,15 @@ pointing to the template unit shipped by the dci-pipeline package
 (/usr/lib/systemd/user/dci-github-stream@.service), so upgrading the
 package upgrades the unit of every instance.
 
-The unit writes the output of the stream to a user-owned log file,
-~/.local/state/log/dci-github-stream/<instance>.log, and to journald.
-dci-github-stream owns that file: it rotates it at 10 MB and keeps three
-generations, so a long-running instance never grows without bound. The
-file is what `status` and `logs` read: on systemd 239 (EL8) the user
-journal is volatile and only root can read it, so `journalctl --user`
-is not usable by the owning user.
+dci-github-stream writes the application log records to a
+user-owned log file, ~/.local/state/log/dci-github-stream/<instance>.log,
+and rotates them itself (RotatingFileHandler): past 10 MB it renames the
+file to <instance>.log.1 and keeps three generations, so a long-running
+instance never grows without bound. journald stays the second sink
+because the logging StreamHandler writes to stderr, which journald
+captures. The file is what `status` and `logs` read: on systemd 239
+(EL8) the user journal is volatile and only root can read it, so
+`journalctl --user` is not usable by the owning user.
 
 Sub-commands:
 
@@ -87,7 +89,7 @@ UNIT_PREFIX = "dci-github-stream"
 # honoured for testing and for running from a source checkout
 UNIT_DIR_ENV = "DCI_GITHUB_STREAM_UNIT_DIR"
 CONFIG_SUBDIR = Path(".config") / "dci-pipeline"
-# the unit writes its output to this user-owned directory below the home
+# dci-github-stream writes its log records to this user-owned directory below the home
 STATE_LOG_SUBDIR = Path(".local") / "state" / "log" / UNIT_PREFIX
 # default rotation threshold and number of generations of the log file;
 # dci-github-stream --log-file owns the rotation (RotatingFileHandler), so
@@ -268,6 +270,25 @@ def read_rules(path):
     return read_env_value(path, RULES_VAR)
 
 
+def effective_rules(instance, explicit=None):
+    """return the absolute path of the rules file an instance uses
+
+    An explicit path (--rules/--config) wins over the one recorded in the
+    environment file, which wins over <instance>-stream.yml. Every form is
+    expanded and resolved, so a relative --rules given from another
+    directory is recorded as one absolute path, and the installer, `status`
+    and the unit (which receives the recorded value) all agree on it. An
+    environment file that only carries DCI_GITHUB_STREAM_SOURCE still
+    falls back to <instance>-stream.yml.
+    """
+    if explicit:
+        return Path(explicit).expanduser().resolve()
+    recorded = read_rules(env_file(instance))
+    if recorded:
+        return Path(recorded).expanduser().resolve()
+    return rules_file(instance).resolve()
+
+
 def env_content(source, rules):
     "return the exact content of the environment file for an instance"
     return (
@@ -335,12 +356,14 @@ def rotated_log_file(instance):
     return path.with_name(path.name + ".1")
 
 
-def wait_for_active(instance, attempts=5):
+def wait_for_active(instance, attempts=20):
     """poll the unit state until it is active, return its last known state
 
-    A unit that systemd accepted but that immediately died (bad rules,
-    missing binary) is reported as inactive so install can fail loudly
-    instead of claiming success.
+    The default window (~19 s at POLL_INTERVAL) is longer than
+    RestartSec=10, so a unit that systemd is (re)starting is not mistaken
+    for a failure: activating and auto-restart keep the poll going. Only a
+    unit that ends up failed or inactive is reported, so install can fail
+    loudly instead of claiming success.
     """
     state = service_state(instance)
     for _ in range(max(1, attempts) - 1):
@@ -349,6 +372,11 @@ def wait_for_active(instance, attempts=5):
         time.sleep(POLL_INTERVAL)
         state = service_state(instance)
     return state
+
+
+def unit_failed(state):
+    "return True when the unit ended up failed or inactive after a start"
+    return not state["active"] and state["state"] in ("failed", "inactive")
 
 
 def read_last_line(path):
@@ -457,8 +485,7 @@ def collect_status(instance):
     "return the status of an instance as a dictionary"
     user = current_user()
     env = env_file(instance)
-    recorded_rules = read_rules(env)
-    rules = Path(recorded_rules) if recorded_rules else rules_file(instance)
+    rules = effective_rules(instance)
     status = service_state(instance)
     status.update(
         {
@@ -590,7 +617,11 @@ def command_check_rules(rules):
 def command_install(args):
     "install, enable and start the user service of an instance"
     instance = args.instance
-    rules = Path(os.path.expanduser(args.rules)) if args.rules else rules_file(instance)
+    env = env_file(instance)
+    # an explicit --rules wins, then the path already recorded in the
+    # environment file, then <instance>-stream.yml: plain install must not
+    # forget the rules a previous install recorded
+    rules = effective_rules(instance, args.rules)
     if not rules.is_file():
         raise InstallerError(
             f"{rules}: rules file not found: write the configuration of the "
@@ -609,7 +640,6 @@ def command_install(args):
     # are known to be valid
     command_check_rules(rules)
 
-    env = env_file(instance)
     source = (args.source or read_source(env)).strip()
     if not source:
         raise InstallerError(
@@ -658,7 +688,7 @@ def command_install(args):
                 f"{started.stderr.strip() or 'unknown error'}"
             )
         state = wait_for_active(instance)
-        if not state["active"]:
+        if unit_failed(state):
             raise InstallerError(
                 f"{unit} is not active after start ({state['state']}): run "
                 f"'{PROG} --instance {instance} logs' or "
@@ -694,13 +724,13 @@ def command_logs(args):
     is exactly why the unit writes this file.
     """
     path = log_file(args.instance)
-    if not path.is_file() or path.stat().st_size == 0:
-        # right after a rotation the active file is missing or empty and the
-        # last lines live in the first generation
+    if not args.follow and (not path.is_file() or path.stat().st_size == 0):
+        # without --follow, right after a rotation the active file is
+        # missing or empty and the last lines live in the first generation
         rotated = rotated_log_file(args.instance)
         if rotated.is_file():
             path = rotated
-    if not path.is_file():
+    if not args.follow and not path.is_file():
         print(
             f"{PROG}: {log_file(args.instance)}: no log file yet: start the "
             f"unit and check 'systemctl --user status "
