@@ -25,7 +25,18 @@ option wins over the GITHUB_STREAM_CONF environment variable, which wins
 over that default.
 
 The configuration is reloaded for every event so that the rules can be
-changed without restarting the service reading the stream.
+changed without restarting the service reading the stream. It is also
+validated once before the stream is connected: an invalid configuration
+stops the tool with a non-zero exit status.
+
+Every event kind flows through the tool: the raw payload is used as is,
+with one reserved event_name key injected from the x-github-event/event
+keys of the payload. The rules select the events they apply to with a
+list of '<path> <op> <value>' conditions on the fields of the payload,
+and an event no rule selects is simply ignored. The commands, the
+comments, the pending descriptions, the standard inputs and the match
+values are Jinja templates expanded with the event: see the README for
+the grammar and the available variables and filters.
 
 Every rule can run a shell command, post a comment on the pull request or
 simply ignore the event. A shell command is executed with bash, and a few
@@ -80,7 +91,9 @@ import urllib.request
 from dataclasses import dataclass, field
 from typing import Optional
 
+import jinja2
 import yaml
+from jinja2.meta import find_undeclared_variables
 
 LOG = logging.getLogger("dci-github-stream")
 
@@ -102,14 +115,11 @@ DEFAULT_COMMAND_TIMEOUT = 3600
 HINT_TIMEOUT = 60
 HINT_LIST_COMMAND = ("dci-auto-launch", "--list-sections")
 
+# The comment events keep a specific authorization behavior (inheritance
+# of the repository and top level auth, refusal comment): they are told
+# apart with the reserved event_name key injected by parse_event().
 KIND_COMMENT = "issue_comment"
 KIND_PULL_REQUEST = "pull_request"
-
-# GitHub event names accepted by the tool, as carried by the X-GitHub-Event
-# header. The other event names (pull_request_review,
-# pull_request_review_comment, pull_request_review_thread, issues, ...) are
-# ignored so that a review never relaunches a job.
-SUPPORTED_EVENT_NAMES = (KIND_COMMENT, KIND_PULL_REQUEST)
 
 # payload keys carrying the GitHub event name when the header is not
 # forwarded on the stream
@@ -123,31 +133,19 @@ ACTIONS = (ACTION_RUN, ACTION_COMMENT, ACTION_IGNORE)
 # effect reported by the decision line of an event no rule selected
 EFFECT_NONE = "none"
 
-STDIN_NONE = "none"
-STDIN_PR_BODY = "pr_body"
-STDIN_VALUES = (STDIN_NONE, STDIN_PR_BODY)
+# exit status used for an invalid configuration, before the stream is read
+EXIT_CONFIG = 1
 
-# Template variables usable in the configuration values, expanded from the
-# event being processed.
-EVENT_TEMPLATE_VARS = (
-    "@url",
-    "@repo",
-    "@org",
-    "@name",
-    "@number",
-    "@sender",
-    "@action",
-    "@base_ref",
-    "@head_ref",
-    "@sha",
-    "@hints",
-)
-# Variables that are expanded by other tools (dci-queue, dci-pipeline-check)
-# and must be left untouched.
-PASS_THROUGH_VARS = ("@QUEUE", "@RESOURCE")
-KNOWN_TEMPLATE_VARS = frozenset(EVENT_TEMPLATE_VARS) | frozenset(PASS_THROUGH_VARS)
-TEMPLATE_RE = re.compile(r"@[A-Za-z_][A-Za-z0-9_]*")
-_NEVER_MATCH = re.compile(r"(?!)")
+# operators of the match conditions
+MATCH_OP_EQ = "=="
+MATCH_OP_NE = "!="
+MATCH_OP_RE = "=~"
+MATCH_OP_NRE = "!~"
+MATCH_OPS = (MATCH_OP_EQ, MATCH_OP_NE, MATCH_OP_RE, MATCH_OP_NRE)
+
+# the only top level variables usable in the Jinja templates of the
+# configuration: the event payload and the test hint names pattern
+ALLOWED_TEMPLATE_VARIABLES = frozenset(("event", "hints_pattern"))
 
 # Rule names are quoted in the refusal comments posted on pull requests.
 REFUSAL_FORMAT = "{sender} unauthorized to call {command}"
@@ -167,23 +165,19 @@ REPO_KEYS = (
 RULE_KEYS = (
     "action",
     "auth",
-    "base_ref",
     "command",
     "comment",
     "continue",
-    "file_match",
-    "ignore_files",
-    "ignore_senders",
     "match",
-    "match_label",
-    "match_pr_body",
-    "merged",
     "name",
-    "no_match_pr_body",
-    "only_if",
     "pending_description",
     "stdin",
 )
+
+# resolved value of a dot path that does not exist in the payload
+_MISSING = object()
+
+_NEVER_MATCH = re.compile(r"(?!)")
 
 
 class ConfigError(Exception):
@@ -195,188 +189,144 @@ class ConfigError(Exception):
 #
 
 
-_WARNED_TEMPLATES = set()
+def _finalize(value):
+    "render a JSON null as an empty string, like the legacy expansion did"
+    return "" if value is None else value
 
 
-def check_template(value, where):
-    """warn about the @tokens of value that are not known template variables.
+JINJA_ENV = jinja2.Environment(
+    undefined=jinja2.StrictUndefined,
+    keep_trailing_newline=True,
+    finalize=_finalize,
+)
+JINJA_ENV.filters["shquote"] = shlex.quote
+DEFAULT_PENDING_TEMPLATE = JINJA_ENV.from_string(DEFAULT_PENDING_DESCRIPTION)
 
-    Only the variables of EVENT_TEMPLATE_VARS are expanded, any other
-    token is left untouched so that legitimate shell values such as
-    quay.io/x/y@sha256:... or ci@redhat.com are accepted verbatim.
+
+def _compile_template(source, where, what):
+    """compile a Jinja template of the configuration.
+
+    The syntax errors and the references to a variable other than event
+    and hints_pattern are reported as configuration errors naming the
+    file, the repository, the rule and the key.
     """
-    for match in TEMPLATE_RE.finditer(value):
-        token = match.group(0)
-        if token in KNOWN_TEMPLATE_VARS:
-            continue
-        key = (where, token)
-        if key in _WARNED_TEMPLATES:
-            continue
-        _WARNED_TEMPLATES.add(key)
-        LOG.warning(
-            "%s: '%s' is not a known template variable, it is left as is",
-            where,
-            token,
+    _as_str(source, f"{where}: {what}")
+    try:
+        ast = JINJA_ENV.parse(source)
+    except jinja2.TemplateSyntaxError as exc:
+        raise ConfigError(f"{where}: invalid {what}: {exc}")
+    unknown = find_undeclared_variables(ast) - ALLOWED_TEMPLATE_VARIABLES
+    if unknown:
+        raise ConfigError(
+            f"{where}: unknown template variable(s) "
+            f"{', '.join(sorted(unknown))} in {what} "
+            f"(expected one of {', '.join(sorted(ALLOWED_TEMPLATE_VARIABLES))})"
         )
+    return JINJA_ENV.from_string(source)
 
 
-def render(value, event, hints=()):
-    """expand the template variables of value using the event.
+def _stringify(value):
+    """return the string form of a resolved payload value.
 
-    The substitution is done in a single pass, so the values of the event
-    are never expanded again and a token that is not a known variable is
-    left as is. The @hints variable renders a group matching one of the
-    hint names, optionally followed by a +<attr>=<value> specification,
-    so that a rule matching Test(@hints): also selects
-    Test<name>+<attr>=<value>:.
+    Booleans, numbers and null are compared through their JSON string
+    form, so that 'pull_request.merged == true' works.
     """
-    hints_pattern = "(?:" + "|".join(hints) + r")(?:\+[^:\s]+)?"
-    values = {
-        "@url": event.get("url") or "",
-        "@repo": event.get("repo") or "",
-        "@org": event.get("org") or "",
-        "@name": event.get("name") or "",
-        "@number": str(event.get("number") or ""),
-        "@sender": event.get("sender") or "",
-        "@action": event.get("action") or "",
-        "@base_ref": event.get("base_ref") or "",
-        "@head_ref": event.get("head_ref") or "",
-        "@sha": event.get("sha") or "",
-        "@hints": hints_pattern,
-    }
-    return TEMPLATE_RE.sub(
-        lambda match: values.get(match.group(0), match.group(0)), value
-    )
+    if isinstance(value, str):
+        return value
+    try:
+        return json.dumps(value)
+    except (TypeError, ValueError):
+        return str(value)
+
+
+def resolve_path(data, path):
+    """resolve a dot separated path into a nested payload.
+
+    Return _MISSING when the path does not exist. Accessing a key of a
+    lazy event or of its lazy pull request triggers the enrichment of
+    the missing pull request data, so both the matchers and the Jinja
+    templates go through this resolution.
+    """
+    current = data
+    for key in path.split("."):
+        if not isinstance(current, dict):
+            return _MISSING
+        try:
+            current = current[key]
+        except KeyError:
+            return _MISSING
+    return current
+
+
+#
+# Match conditions
+#
+
+
+@dataclass(frozen=True)
+class Condition:
+    "one '<path> <op> <value>' match condition of a rule"
+
+    path: str
+    op: str
+    value: str
+    template: "jinja2.Template"
+
+    def __str__(self):
+        return f"{self.path} {self.op} {self.value}"
+
+
+def _split_match_string(text, where):
+    "split a match string on the first occurrence of an operator"
+    found = None
+    for op in MATCH_OPS:
+        position = text.find(op)
+        if position != -1 and (found is None or position < found[1]):
+            found = (op, position)
+    if found is None:
+        raise ConfigError(
+            f"{where}: missing operator "
+            f"(expected one of {', '.join(MATCH_OPS)}) in '{text}'"
+        )
+    op, position = found
+    return text[:position].strip(), op, text[position + len(op) :].strip()
+
+
+def _strip_quotes(value):
+    "remove one pair of surrounding quotes from a match value"
+    if len(value) >= 2 and value[0] == value[-1] and value[0] in ("'", '"'):
+        return value[1:-1]
+    return value
+
+
+def parse_match_string(text, where):
+    """parse one '<path> <op> <value>' match condition.
+
+    The value is a Jinja template; a regular expression value without
+    any template variable is compile checked here, the ones using
+    hints_pattern are compiled per event.
+    """
+    _as_str(text, where)
+    path, op, value = _split_match_string(text, where)
+    if not path:
+        raise ConfigError(f"{where}: missing path in '{text}'")
+    value = _strip_quotes(value)
+    template = _compile_template(value, where, "match value")
+    if op in (MATCH_OP_RE, MATCH_OP_NRE):
+        ast = JINJA_ENV.parse(value)
+        if not find_undeclared_variables(ast):
+            try:
+                re.compile(value, re.IGNORECASE | re.MULTILINE)
+            except re.error as exc:
+                raise ConfigError(
+                    f"{where}: invalid regular expression in match value: {exc}"
+                )
+    return Condition(path=path, op=op, value=value, template=template)
 
 
 #
 # Event parsing
 #
-
-
-def _login(value):
-    "return the login of a GitHub user object"
-    if isinstance(value, dict):
-        return value.get("login") or ""
-    return ""
-
-
-def _labels(value):
-    "return the label names of an issue or pull request object"
-    labels = value.get("labels")
-    if not isinstance(labels, list):
-        return ()
-    return tuple(label.get("name") or "" for label in labels if isinstance(label, dict))
-
-
-def _base_event(payload, repository):
-    "build the fields shared by all the events"
-    if not isinstance(repository, dict):
-        LOG.debug("ignoring an event with a malformed repository")
-        repository = {}
-    full_name = repository.get("full_name") or ""
-    if not isinstance(full_name, str):
-        full_name = ""
-    owner = repository.get("owner") or {}
-    if not isinstance(owner, dict):
-        owner = {}
-    if isinstance(owner.get("login"), str):
-        org = owner["login"]
-    else:
-        org = full_name.split("/")[0] if "/" in full_name else ""
-    name = repository.get("name") or (full_name.split("/")[-1] if full_name else "")
-    if not isinstance(name, str):
-        name = ""
-    return {
-        "action": payload.get("action") or "",
-        "repo": full_name,
-        "org": org,
-        "name": name,
-        "label": _label_name(payload),
-    }
-
-
-def _label_name(payload):
-    "return the label name of a labeled or unlabeled event"
-    label = payload.get("label")
-    if isinstance(label, dict):
-        return label.get("name") or ""
-    return ""
-
-
-def _parse_comment_event(payload):
-    "normalize an issue_comment event"
-    # Only a new comment triggers anything: an edited or deleted comment
-    # still carries its body in the payload and would relaunch the job.
-    action = payload.get("action") or ""
-    if action != "created":
-        LOG.debug("skipping issue_comment event with the action '%s'", action)
-        return None
-    issue = payload["issue"]
-    comment = payload["comment"]
-    pull_request = issue.get("pull_request")
-    if not isinstance(pull_request, dict) or not pull_request.get("url"):
-        LOG.debug("skipping comment on an issue that is not a pull request")
-        return None
-    body = comment.get("body") or ""
-    if not body:
-        LOG.debug("skipping comment without a body")
-        return None
-    repository = payload.get("repository") or {}
-    event = _base_event(payload, repository)
-    event.update(
-        {
-            "kind": KIND_COMMENT,
-            "body": body,
-            "url": pull_request.get("html_url") or "",
-            "pulls_url": pull_request.get("url") or "",
-            "comments_url": issue.get("comments_url") or "",
-            "number": issue.get("number"),
-            "labels": _labels(issue),
-            "sender": _login(payload.get("sender")),
-            "base_ref": "",
-            "head_ref": "",
-            "sha": "",
-            "merged": False,
-        }
-    )
-    return event
-
-
-def _parse_pull_request_event(payload):
-    "normalize a pull_request event"
-    pull_request = payload["pull_request"]
-    base = pull_request.get("base") or {}
-    head = pull_request.get("head") or {}
-    if not isinstance(base, dict) or not isinstance(head, dict):
-        LOG.debug("ignoring a pull request event with a malformed base or head")
-        return None
-    repository = payload.get("repository")
-    if not isinstance(repository, dict):
-        repository = base.get("repo")
-    if not isinstance(repository, dict):
-        repository = {}
-    if not pull_request.get("url"):
-        LOG.debug("skipping pull request event without an API URL")
-        return None
-    event = _base_event(payload, repository)
-    event.update(
-        {
-            "kind": KIND_PULL_REQUEST,
-            "body": pull_request.get("body") or "",
-            "url": pull_request.get("html_url") or "",
-            "pulls_url": pull_request.get("url") or "",
-            "comments_url": pull_request.get("comments_url") or "",
-            "number": pull_request.get("number"),
-            "labels": _labels(pull_request),
-            "sender": _login(payload.get("sender")),
-            "base_ref": base.get("ref") or "",
-            "head_ref": head.get("ref") or "",
-            "sha": head.get("sha") or "",
-            "merged": bool(pull_request.get("merged")),
-        }
-    )
-    return event
 
 
 def _event_name(payload):
@@ -391,8 +341,11 @@ def _event_name(payload):
 def parse_event(line):
     """parse one line of the event stream.
 
-    Return a normalized event dictionary or None when the line is not a
-    supported event. This never raises and never stops the stream.
+    Return the raw payload with one reserved event_name key injected,
+    resolved from the x-github-event/event keys of the payload and left
+    empty when the payload carries no event name. Every event kind flows
+    through: an event no rule selects is simply reported with
+    effect=none. This never raises and never stops the stream.
     """
     if isinstance(line, bytes):
         line = line.decode("utf-8", errors="replace")
@@ -407,41 +360,66 @@ def parse_event(line):
     if not isinstance(payload, dict):
         LOG.warning("skipping event that is not a JSON object")
         return None
-    name = _event_name(payload)
-    if name and name not in SUPPORTED_EVENT_NAMES:
-        LOG.debug("skipping unsupported GitHub event '%s'", name)
-        return None
-    # Without an event name in the payload, the shape of the payload is the
-    # only clue: the checks are exclusive, a review or a review comment also
-    # carries a pull_request (or a comment) and must not be normalized as a
-    # pull request event.
-    if isinstance(payload.get("issue"), dict) and isinstance(
-        payload.get("comment"), dict
-    ):
-        return _parse_comment_event(payload)
-    if "review" in payload:
-        LOG.debug("skipping pull request review event")
-        return None
-    if "thread" in payload:
-        LOG.debug("skipping pull request review thread event")
-        return None
-    if isinstance(payload.get("comment"), dict) and isinstance(
-        payload.get("pull_request"), dict
-    ):
-        LOG.debug("skipping pull request review comment event")
-        return None
-    pull_request = payload.get("pull_request")
-    if (
-        isinstance(pull_request, dict)
-        and isinstance(pull_request.get("base"), dict)
-        and isinstance(pull_request.get("head"), dict)
-        # A real pull_request event always carries a top-level number, a
-        # review thread does not.
-        and isinstance(payload.get("number"), int)
-    ):
-        return _parse_pull_request_event(payload)
-    LOG.debug("skipping event that is neither a comment nor a pull request event")
-    return None
+    payload = dict(payload)
+    payload["event_name"] = _event_name(payload)
+    return payload
+
+
+def repo_parts(event):
+    """return (full_name, org, name) derived from the repository object.
+
+    The organization and the repository name fall back to the parts of
+    the full name when the owner object is missing or malformed.
+    """
+    repository = event.get("repository")
+    if not isinstance(repository, dict):
+        repository = {}
+    full_name = repository.get("full_name") or ""
+    if not isinstance(full_name, str):
+        full_name = ""
+    owner = repository.get("owner") or {}
+    if isinstance(owner, dict) and isinstance(owner.get("login"), str):
+        org = owner["login"]
+    else:
+        org = full_name.split("/")[0] if "/" in full_name else ""
+    name = repository.get("name") or (full_name.split("/")[-1] if full_name else "")
+    if not isinstance(name, str):
+        name = ""
+    return full_name, org, name
+
+
+def pr_number(event):
+    "return the number of the pull request (or of the issue) of the event"
+    for path in ("pull_request.number", "issue.number"):
+        value = resolve_path(event, path)
+        if value is not _MISSING and value is not None:
+            return value
+    return ""
+
+
+def comments_url(event):
+    "return the URL used to comment on the pull request of the event"
+    for path in ("issue.comments_url", "pull_request.comments_url"):
+        value = resolve_path(event, path)
+        if isinstance(value, str) and value:
+            return value
+    return ""
+
+
+def pulls_url(event):
+    "return the API URL of the pull request of the event"
+    value = resolve_path(event, "pull_request.url")
+    if isinstance(value, str) and value:
+        return value
+    return ""
+
+
+def sender_login(event):
+    "return the login of the sender of the event"
+    value = resolve_path(event, "sender.login")
+    if isinstance(value, str):
+        return value
+    return ""
 
 
 #
@@ -470,21 +448,12 @@ class Rule:
     index: int
     action: str = ACTION_RUN
     command: Optional[str] = None
-    comment: Optional[str] = None
-    stdin: str = STDIN_NONE
-    pending_description: Optional[str] = None
+    comment: Optional["jinja2.Template"] = None
+    stdin: Optional["jinja2.Template"] = None
+    pending_description: Optional["jinja2.Template"] = None
     continue_after: bool = False
-    match: Optional[str] = None
-    match_pr_body: Optional[str] = None
-    no_match_pr_body: Optional[str] = None
-    file_match: Optional[str] = None
-    ignore_files: Optional[str] = None
-    ignore_senders: tuple = ()
-    only_if: Optional[str] = None
-    base_ref: Optional[str] = None
-    match_label: Optional[str] = None
-    merged: Optional[bool] = None
     auth: Optional[AuthSpec] = None
+    match: tuple = ()
 
 
 @dataclass
@@ -497,7 +466,7 @@ class RepoConfig:
     skip_labels: tuple = ()
     voting: bool = True
     auth: Optional[AuthSpec] = None
-    pending_description: str = DEFAULT_PENDING_DESCRIPTION
+    pending_description: "jinja2.Template" = DEFAULT_PENDING_TEMPLATE
     commands: dict = field(default_factory=dict)
     rules: tuple = ()
 
@@ -546,15 +515,6 @@ def _as_str_list(value, where):
     return tuple(_as_str(item, where) for item in _as_list(value, where))
 
 
-def _compile(pattern, where, what):
-    "compile a regular expression of the configuration"
-    _as_str(pattern, f"{where}: {what}")
-    try:
-        return re.compile(pattern, re.IGNORECASE | re.MULTILINE)
-    except re.error as exc:
-        raise ConfigError(f"{where}: invalid regular expression in {what}: {exc}")
-
-
 def _load_auth(value, where):
     "validate an auth specification"
     if value is None:
@@ -576,8 +536,9 @@ def _load_commands(value, where):
     commands = {}
     for name, script in value.items():
         _as_str(name, f"{where}: command name")
-        commands[name] = _as_str(script, f"{where}: command '{name}'")
-        check_template(commands[name], f"{where}: command '{name}'")
+        commands[name] = _compile_template(
+            script, f"{where}: command '{name}'", "command"
+        )
     return commands
 
 
@@ -599,12 +560,7 @@ def _load_rule(index, value, where, commands):
         )
     rule.action = action
     if "stdin" in value:
-        rule.stdin = _as_str(value["stdin"], f"{where}: stdin")
-        if rule.stdin not in STDIN_VALUES:
-            raise ConfigError(
-                f"{where}: unknown stdin value '{rule.stdin}' "
-                f"(expected one of {', '.join(STDIN_VALUES)})"
-            )
+        rule.stdin = _compile_template(value["stdin"], where, "stdin")
     if "command" in value:
         rule.command = _as_str(value["command"], f"{where}: command")
         if rule.command not in commands:
@@ -612,37 +568,23 @@ def _load_rule(index, value, where, commands):
         if action != ACTION_RUN:
             raise ConfigError(f"{where}: command is only valid for the run action")
     if "comment" in value:
-        rule.comment = _as_str(value["comment"], f"{where}: comment")
-        check_template(rule.comment, f"{where}: comment")
+        rule.comment = _compile_template(value["comment"], where, "comment")
     if "pending_description" in value:
-        rule.pending_description = _as_str(
-            value["pending_description"], f"{where}: pending_description"
+        rule.pending_description = _compile_template(
+            value["pending_description"], where, "pending_description"
         )
-        check_template(rule.pending_description, f"{where}: pending_description")
     if "continue" in value:
         rule.continue_after = _as_bool(value["continue"], f"{where}: continue")
-    if "merged" in value:
-        rule.merged = _as_bool(value["merged"], f"{where}: merged")
     if "auth" in value:
         rule.auth = _load_auth(value["auth"], f"{where}: auth")
-    if "ignore_senders" in value:
-        rule.ignore_senders = _as_str_list(
-            value["ignore_senders"], f"{where}: ignore_senders"
+    if "match" in value:
+        raw = value["match"]
+        if isinstance(raw, str):
+            raw = [raw]
+        rule.match = tuple(
+            parse_match_string(item, f"{where}: match")
+            for item in _as_list(raw, f"{where}: match")
         )
-    for key, attribute in (
-        ("match", "match"),
-        ("match_pr_body", "match_pr_body"),
-        ("no_match_pr_body", "no_match_pr_body"),
-        ("file_match", "file_match"),
-        ("ignore_files", "ignore_files"),
-        ("only_if", "only_if"),
-        ("base_ref", "base_ref"),
-        ("match_label", "match_label"),
-    ):
-        if key in value:
-            check_template(_as_str(value[key], f"{where}: {key}"), f"{where}: {key}")
-            _compile(value[key], where, key)
-            setattr(rule, attribute, value[key])
     if action == ACTION_RUN and not rule.command:
         raise ConfigError(f"{where}: the run action requires a command")
     if action == ACTION_COMMENT and not rule.comment:
@@ -669,10 +611,9 @@ def _load_repo(pattern, value, where, common_commands):
     if "voting" in value:
         repo.voting = _as_bool(value["voting"], f"{where}: voting")
     if "pending_description" in value:
-        repo.pending_description = _as_str(
-            value["pending_description"], f"{where}: pending_description"
+        repo.pending_description = _compile_template(
+            value["pending_description"], where, "pending_description"
         )
-        check_template(repo.pending_description, f"{where}: pending_description")
     if "auth" in value:
         repo.auth = _load_auth(value["auth"], f"{where}: auth")
     commands = dict(common_commands)
@@ -1026,15 +967,13 @@ class CommandRunner:
         return self._run(code, None, timeout)
 
     def command_pr_body(self, code, pr_body, timeout=None):
-        "run a command with the description of the pull request on its input"
+        "run a command with a string on its standard input"
         return self._run(code, pr_body, timeout)
 
     def _run(self, code, stdin, timeout):
         if self.dry_run:
             if stdin is not None:
-                LOG.info(
-                    "dry-run: would run command with the PR body on stdin: %s", code
-                )
+                LOG.info("dry-run: would run command with data on stdin: %s", code)
             else:
                 LOG.info("dry-run: would run command: %s", code)
             print(f"+ COMMAND {code}", file=sys.stderr)
@@ -1083,6 +1022,43 @@ class CommandRunner:
 #
 
 
+class _LazyPullRequest(dict):
+    """copy of the pull request data of an event, fetching fields on demand.
+
+    The body and the changed files are fetched from the GitHub API only
+    when a matcher or a template references them, and only once per
+    event: the fetched value stays in the copy.
+    """
+
+    def __init__(self, engine, data):
+        super().__init__(data)
+        self._engine = engine
+
+    def __missing__(self, key):
+        if self._engine.fill_pr_field(self, key):
+            return dict.__getitem__(self, key)
+        raise KeyError(key)
+
+
+class LazyEvent(dict):
+    """copy of a raw event payload with lazily enriched pull request data.
+
+    The engine always works on this copy: enriching it only adds keys to
+    the copy, so the payload read from the stream is never mutated.
+    """
+
+    def __init__(self, engine, payload):
+        super().__init__(payload)
+        self._engine = engine
+
+    def __missing__(self, key):
+        if key == "pull_request":
+            self._engine.ensure_pr_data(self)
+            if "pull_request" in self:
+                return dict.__getitem__(self, "pull_request")
+        raise KeyError(key)
+
+
 class Engine:
     "apply the configuration to the events"
 
@@ -1092,43 +1068,60 @@ class Engine:
         self.runner = runner
         self.auth = auth
         self.hints = tuple(hints)
-        self._pr_body_cache = {}
-        self._files_cache = {}
+        self._hints_pattern = None
         self._pattern_cache = {}
+        self._event = None
+        self._pr_event = None
 
     def process(self, event):
         "apply the rules of the configuration to an event"
         results = []
-        self._pr_body_cache.clear()
-        self._files_cache.clear()
+        event = LazyEvent(self, event)
+        self._event = event
+        self.ensure_pr_data(event)
         repo = self.find_repo(event)
         if repo is None:
-            LOG.debug("no configuration for the repository '%s'", event.get("repo"))
+            LOG.debug("no configuration for the repository '%s'", repo_parts(event)[0])
             return results
         if repo.skip:
-            LOG.info("%s: ignored by the configuration", event.get("repo"))
+            LOG.info("%s: ignored by the configuration", repo_parts(event)[0])
             return results
         skip_labels = set(repo.skip_labels)
-        if skip_labels and skip_labels.intersection(event.get("labels") or ()):
-            LOG.info(
-                "%s#%s: ignored because of the label(s) %s",
-                event.get("repo"),
-                event.get("number"),
-                ", ".join(sorted(skip_labels.intersection(event.get("labels") or ()))),
-            )
-            return results
+        if skip_labels:
+            labels = set(self.labels(event))
+            if skip_labels.intersection(labels):
+                LOG.info(
+                    "%s#%s: ignored because of the label(s) %s",
+                    repo_parts(event)[0],
+                    pr_number(event),
+                    ", ".join(sorted(skip_labels.intersection(labels))),
+                )
+                return results
         for rule in repo.rules:
-            if not self.matches(rule, event):
+            try:
+                if not self.matches(rule, event):
+                    continue
+                if not self.authorized(rule, repo, event):
+                    if event.get("event_name") == KIND_COMMENT:
+                        # A refused comment is answered once, in refuse(),
+                        # and nothing else is dispatched for the event.
+                        return results
+                    # An event refused by a rule-level auth is just a rule
+                    # that does not apply: a later rule may still handle it.
+                    continue
+                results.extend(self.apply(rule, repo, event))
+            except jinja2.TemplateError as exc:
+                # A rule referencing a field the event does not carry is
+                # skipped: the stream survives a rule written for another
+                # kind of event.
+                LOG.error(
+                    "%s#%s: rule %s skipped: cannot render a template: %s",
+                    repo_parts(event)[0],
+                    pr_number(event),
+                    rule.name,
+                    exc,
+                )
                 continue
-            if not self.authorized(rule, repo, event):
-                if event.get("kind") == KIND_COMMENT:
-                    # A refused comment is answered once, in refuse(), and
-                    # nothing else is dispatched for the event.
-                    return results
-                # A pull request event refused by a rule-level auth is just a
-                # rule that does not apply: a later rule may still handle it.
-                continue
-            results.extend(self.apply(rule, repo, event))
             if not rule.continue_after:
                 break
         return results
@@ -1140,113 +1133,167 @@ class Engine:
         against the whole <org>/<repo> name, so that "dci-labs/grout" does
         not capture "dci-labs/grout-config".
         """
-        repo_name = event.get("repo") or ""
+        repo_name = repo_parts(event)[0]
         for repo in self.config.repos:
             if repo.regex.fullmatch(repo_name):
                 return repo
         return None
 
-    def pattern(self, rule, attribute, event):
-        "return the regular expression of a selector, expanded for the event"
-        source = render(getattr(rule, attribute), event, self.hints)
-        key = (attribute, source)
-        compiled = self._pattern_cache.get(key)
+    def labels(self, event):
+        "return the label names carried by the event"
+        if event.get("event_name") == KIND_COMMENT:
+            source = resolve_path(event, "issue.labels")
+        else:
+            source = resolve_path(event, "pull_request.labels")
+            if not isinstance(source, list):
+                source = resolve_path(event, "issue.labels")
+        if not isinstance(source, list):
+            return ()
+        return tuple(
+            item.get("name") or "" for item in source if isinstance(item, dict)
+        )
+
+    @property
+    def hints_pattern(self):
+        "return the regular expression matching the handled test hints"
+        if self._hints_pattern is None:
+            self._hints_pattern = "(?:" + "|".join(self.hints) + r")(?:\+[^:\s]+)?"
+        return self._hints_pattern
+
+    def render(self, template, event):
+        "render a template of the configuration against the event"
+        return template.render(event=event, hints_pattern=self.hints_pattern)
+
+    def pattern(self, source):
+        "compile a regular expression, never matching when it is invalid"
+        compiled = self._pattern_cache.get(source)
         if compiled is None:
             try:
                 compiled = re.compile(source, re.IGNORECASE | re.MULTILINE)
             except re.error as exc:
-                LOG.error(
-                    "invalid regular expression '%s' for %s: %s", source, rule.name, exc
-                )
+                LOG.error("invalid regular expression '%s': %s", source, exc)
                 compiled = _NEVER_MATCH
-            self._pattern_cache[key] = compiled
+            self._pattern_cache[source] = compiled
         return compiled
 
     def matches(self, rule, event):
-        "return True if all the selectors of the rule match the event"
-
-        def no_match(selector):
-            LOG.debug(
-                "%s#%s: rule %s not selected (%s)",
-                event.get("repo"),
-                event.get("number"),
-                rule.name,
-                selector,
-            )
-            return False
-
-        sender = (event.get("sender") or "").lower()
-        if rule.ignore_senders:
-            ignored = {name.lower() for name in rule.ignore_senders}
-            if sender in ignored:
-                return no_match("ignore_senders")
-        if rule.only_if is not None and not self.pattern(rule, "only_if", event).search(
-            event.get("action") or ""
-        ):
-            return no_match("only_if")
-        if rule.base_ref is not None and not self.pattern(
-            rule, "base_ref", event
-        ).search(event.get("base_ref") or ""):
-            return no_match("base_ref")
-        if rule.merged is not None and bool(event.get("merged")) != rule.merged:
-            return no_match("merged")
-        if rule.match_label is not None:
-            label = event.get("label") or ""
-            if not label or not self.pattern(rule, "match_label", event).search(label):
-                return no_match("match_label")
-        if rule.match is not None and not self.pattern(rule, "match", event).search(
-            event.get("body") or ""
-        ):
-            return no_match("match")
-        if rule.match_pr_body is not None or rule.no_match_pr_body is not None:
-            pr_body = self.pr_body(event)
-            if rule.match_pr_body is not None and not self.pattern(
-                rule, "match_pr_body", event
-            ).search(pr_body):
-                return no_match("match_pr_body")
-            if rule.no_match_pr_body is not None and self.pattern(
-                rule, "no_match_pr_body", event
-            ).search(pr_body):
-                return no_match("no_match_pr_body")
-        if rule.file_match is not None or rule.ignore_files is not None:
-            files = self.files(event)
-            if rule.ignore_files is not None:
-                ignore = self.pattern(rule, "ignore_files", event)
-                files = [name for name in files if not ignore.search(name)]
-            if rule.file_match is not None:
-                match = self.pattern(rule, "file_match", event)
-                if not any(match.search(name) for name in files):
-                    return no_match("file_match")
+        "return True if all the conditions of the rule match the event"
+        for condition in rule.match:
+            if not self.condition_matches(condition, event):
+                LOG.debug(
+                    "%s#%s: rule %s not selected (%s)",
+                    repo_parts(event)[0],
+                    pr_number(event),
+                    rule.name,
+                    condition,
+                )
+                return False
         return True
+
+    def condition_matches(self, condition, event):
+        """evaluate one condition against the event.
+
+        A missing path never matches, not even with != or !~. A list is
+        matched element by element: == and =~ are true when one element
+        satisfies the operator, != and !~ when none does.
+        """
+        value = resolve_path(event, condition.path)
+        if value is _MISSING:
+            return False
+        rendered = self.render(condition.template, event)
+        if isinstance(value, list):
+            items = [_stringify(item) for item in value]
+        else:
+            items = [_stringify(value)]
+        if condition.op in (MATCH_OP_EQ, MATCH_OP_RE):
+            return any(self._satisfies(condition, item, rendered) for item in items)
+        return not any(self._satisfies(condition, item, rendered) for item in items)
+
+    def _satisfies(self, condition, item, rendered):
+        "apply one operator to one resolved element"
+        if condition.op in (MATCH_OP_EQ, MATCH_OP_NE):
+            return item == rendered
+        return self.pattern(rendered).search(item) is not None
+
+    def ensure_pr_data(self, event):
+        """make event.pull_request.body and event.pull_request.files resolvable.
+
+        For an issue_comment event, a synthetic pull_request is merged
+        from issue.pull_request (url, html_url) and issue.number, so that
+        the body and the changed files can be fetched on demand. For the
+        other events carrying a pull request, the existing object is
+        copied and enriched the same lazy way. Everything happens on the
+        copy carried by the engine: the raw payload is never mutated.
+        """
+        if self._pr_event is event:
+            return
+        self._pr_event = event
+        if "pull_request" not in event:
+            if event.get("event_name") == KIND_COMMENT:
+                issue = event.get("issue")
+                ref = issue.get("pull_request") if isinstance(issue, dict) else None
+                if (
+                    isinstance(ref, dict)
+                    and isinstance(ref.get("url"), str)
+                    and ref["url"]
+                ):
+                    pull_request = _LazyPullRequest(self, {})
+                    pull_request["url"] = ref["url"]
+                    if isinstance(ref.get("html_url"), str):
+                        pull_request["html_url"] = ref["html_url"]
+                    if isinstance(issue.get("number"), int):
+                        pull_request["number"] = issue["number"]
+                    event["pull_request"] = pull_request
+            return
+        pull_request = event["pull_request"]
+        if isinstance(pull_request, dict):
+            event["pull_request"] = _LazyPullRequest(self, pull_request)
+
+    def fill_pr_field(self, pull_request, key):
+        "fetch one field of the pull request of the current event, once"
+        if key == "body" and "body" not in pull_request:
+            url = pull_request.get("url")
+            if isinstance(url, str) and url:
+                pull_request["body"] = self.client.get_pr_body(url) or ""
+                return True
+        if key == "files" and "files" not in pull_request:
+            number = pull_request.get("number")
+            full_name = repo_parts(self._event or {})[0]
+            if full_name and number:
+                pull_request["files"] = list(
+                    self.client.get_pr_files(full_name, number)
+                )
+                return True
+        return False
 
     def authorized(self, rule, repo, event):
         """check the authorization of the sender for the rule.
 
         A comment event inherits the repository and the top-level auth when
-        the rule does not define its own. A pull request event does not
-        inherit anything: only an explicit rule-level auth applies, so that
-        enabling auth on a repository does not filter the pull request
-        events of its rules.
+        the rule does not define its own. The other events do not inherit
+        anything: only an explicit rule-level auth applies, so that
+        enabling auth on a repository does not filter their events.
         """
-        if event.get("kind") == KIND_COMMENT:
+        if event.get("event_name") == KIND_COMMENT:
             spec = rule.auth or repo.auth or self.config.auth
         else:
             spec = rule.auth
         if spec is None or not spec.active:
             return True
-        sender = event.get("sender") or ""
-        if self.auth.allowed(spec, event.get("org"), event.get("name"), sender):
+        login = sender_login(event)
+        full_name, org, name = repo_parts(event)
+        if self.auth.allowed(spec, org, name, login):
             return True
-        if event.get("kind") != KIND_COMMENT:
+        if event.get("event_name") != KIND_COMMENT:
             LOG.info(
                 "%s#%s: %s unauthorized for rule %s",
-                event.get("repo"),
-                event.get("number"),
-                sender or "an unknown sender",
+                full_name,
+                pr_number(event),
+                login or "an unknown sender",
                 rule.name,
             )
             return False
-        self.refuse(rule, event, sender)
+        self.refuse(rule, event, login)
         return False
 
     def refuse(self, rule, event, sender):
@@ -1257,12 +1304,12 @@ class Engine:
             body = REFUSAL_NO_SENDER_FORMAT.format(command=rule.name)
         LOG.info(
             "%s#%s: refusing %s for %s",
-            event.get("repo"),
-            event.get("number"),
+            repo_parts(event)[0],
+            pr_number(event),
             rule.name,
             sender or "an unknown sender",
         )
-        self.client.post_comment(event.get("comments_url") or "", body)
+        self.client.post_comment(comments_url(event), body)
 
     def apply(self, rule, repo, event):
         "apply the action of a rule"
@@ -1270,19 +1317,17 @@ class Engine:
         if rule.action == ACTION_IGNORE:
             LOG.debug("%s: nothing to do", rule.name)
             return results
+        comment = self.render(rule.comment, event) if rule.comment else None
         if rule.action == ACTION_COMMENT:
-            self.client.post_comment(
-                event.get("comments_url") or "",
-                render(rule.comment or "", event, self.hints),
-            )
+            self.client.post_comment(comments_url(event), comment or "")
             return results
-        if rule.comment:
-            self.client.post_comment(
-                event.get("comments_url") or "", render(rule.comment, event, self.hints)
-            )
-        code = render(repo.commands[rule.command], event, self.hints)
-        if rule.stdin == STDIN_PR_BODY:
-            result = self.runner.command_pr_body(code, self.pr_body(event))
+        code = self.render(repo.commands[rule.command], event)
+        stdin_text = self.render(rule.stdin, event) if rule.stdin else ""
+        description = self.pending_description(rule, repo, event)
+        if comment:
+            self.client.post_comment(comments_url(event), comment)
+        if stdin_text:
+            result = self.runner.command_pr_body(code, stdin_text)
         else:
             result = self.runner.command(code)
         if not getattr(self.runner, "dry_run", False):
@@ -1293,8 +1338,8 @@ class Engine:
                 for line in output.splitlines():
                     LOG.info(
                         "%s#%s: command %s (%s) %s: %s",
-                        event.get("repo"),
-                        event.get("number"),
+                        repo_parts(event)[0],
+                        pr_number(event),
                         rule.command,
                         rule.name,
                         stream,
@@ -1302,8 +1347,8 @@ class Engine:
                     )
             LOG.info(
                 "%s#%s: command %s (%s) exited with code %s",
-                event.get("repo"),
-                event.get("number"),
+                repo_parts(event)[0],
+                pr_number(event),
                 rule.command,
                 rule.name,
                 result.rc,
@@ -1316,7 +1361,6 @@ class Engine:
                 "rc": result.rc,
             }
         )
-        description = self.pending_description(rule, repo, event)
         emitted_success = self.replay(
             rule,
             event,
@@ -1339,9 +1383,7 @@ class Engine:
                     }
                 )
             else:
-                self.client.set_status(
-                    event.get("pulls_url") or "", STATE_PENDING, description
-                )
+                self.client.set_status(pulls_url(event), STATE_PENDING, description)
                 results.append(
                     {
                         "rule": rule.name,
@@ -1354,11 +1396,8 @@ class Engine:
 
     def pending_description(self, rule, repo, event):
         "return the pending status description of a rule, expanded for the event"
-        source = rule.pending_description or repo.pending_description
-        return (
-            render(source or DEFAULT_PENDING_DESCRIPTION, event, self.hints)
-            or DEFAULT_PENDING_DESCRIPTION
-        )
+        template = rule.pending_description or repo.pending_description
+        return self.render(template, event) or DEFAULT_PENDING_DESCRIPTION
 
     def replay(self, rule, event, actions, description, emit_statuses=True):
         """send the actions recorded by a command, return True if one succeeded.
@@ -1369,15 +1408,15 @@ class Engine:
         comments are always posted.
         """
         emitted_success = False
-        pulls_url = event.get("pulls_url") or ""
-        comments_url = event.get("comments_url") or ""
+        status_url = pulls_url(event)
+        comment_url = comments_url(event)
         for action in actions:
             kind = action.get("action")
             text = action.get("description") or ""
             if kind == "pending":
                 if emit_statuses:
                     self.client.set_status(
-                        pulls_url, STATE_PENDING, text or description
+                        status_url, STATE_PENDING, text or description
                     )
                 else:
                     LOG.debug("not posting the pending status of %s", rule.name)
@@ -1385,35 +1424,15 @@ class Engine:
                 emitted_success = True
                 if emit_statuses:
                     self.client.set_status(
-                        pulls_url, STATE_SUCCESS, text or SUCCESS_DESCRIPTION
+                        status_url, STATE_SUCCESS, text or SUCCESS_DESCRIPTION
                     )
                 else:
                     LOG.debug("not posting the success status of %s", rule.name)
             elif kind == "comment":
-                self.client.post_comment(comments_url, text)
+                self.client.post_comment(comment_url, text)
             else:
                 LOG.warning("ignoring the unknown action '%s' of %s", kind, rule.name)
         return emitted_success
-
-    def pr_body(self, event):
-        "return the description of the pull request of the event"
-        key = event.get("pulls_url") or ""
-        if key not in self._pr_body_cache:
-            if event.get("kind") == KIND_PULL_REQUEST:
-                body = event.get("body") or ""
-            else:
-                body = self.client.get_pr_body(key) or ""
-            self._pr_body_cache[key] = body
-        return self._pr_body_cache[key]
-
-    def files(self, event):
-        "return the files changed by the pull request of the event"
-        key = event.get("pulls_url") or ""
-        if key not in self._files_cache:
-            self._files_cache[key] = tuple(
-                self.client.get_pr_files(event.get("repo") or "", event.get("number"))
-            )
-        return self._files_cache[key]
 
 
 #
@@ -1428,7 +1447,7 @@ def log_decision(event, results):
     so an event may produce several lines. An event no rule selected is
     reported once with effect=none.
     """
-    repo = event.get("repo") or "-"
+    repo = repo_parts(event)[0] or "-"
     action = event.get("action") or "-"
     if not results:
         LOG.debug(
@@ -1469,10 +1488,10 @@ def process_stream(lines, config_path, client, runner, auth):
                 continue
             LOG.debug(
                 "%s#%s: processing %s event, action=%s",
-                event.get("repo"),
-                event.get("number"),
-                event.get("kind"),
-                event.get("action"),
+                repo_parts(event)[0],
+                pr_number(event),
+                event.get("event_name") or "unknown",
+                event.get("action") or "-",
             )
             config = load_config(config_path)
             engine = Engine(
@@ -1494,7 +1513,7 @@ def process_stream(lines, config_path, client, runner, auth):
         if results:
             log_decision(event, results)
         else:
-            LOG.debug("%s#%s: no rule selected", event.get("repo"), event.get("number"))
+            LOG.debug("%s#%s: no rule selected", repo_parts(event)[0], pr_number(event))
             log_decision(event, results)
 
 
@@ -1509,7 +1528,7 @@ def check_config(path):
         config = load_config(path)
     except ConfigError as exc:
         print(exc, file=sys.stderr)
-        return 1
+        return EXIT_CONFIG
     rules = sum(len(repo.rules) for repo in config.repos)
     LOG.info(
         "%s: configuration is valid (%d repository pattern(s), %d rule(s))",
@@ -1613,6 +1632,13 @@ def main(argv=None):
     )
     if args.check_config:
         return check_config(args.config)
+    # validate the configuration before connecting the stream: a broken
+    # file must stop the tool instead of skipping every event
+    try:
+        load_config(args.config)
+    except ConfigError as exc:
+        print(exc, file=sys.stderr)
+        return EXIT_CONFIG
     client = GitHubClient(dry_run=args.dry_run)
     try:
         process_stream(
@@ -1624,7 +1650,7 @@ def main(argv=None):
         )
     except BaseException:
         # report uncaught errors through the logger so that the traceback
-        # reaches the RotatingFileHandler (--log-file) instead of only the
+        # reaches the RotatingFileHandler(--log-file) instead of only the
         # interpreter's stderr, which the unit redirects to the same file
         LOG.exception("uncaught error while processing the stream")
         raise

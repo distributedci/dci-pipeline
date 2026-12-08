@@ -1,6 +1,6 @@
 Name:           dci-pipeline
 # to keep in sync with setup.py and Dockerfile
-Version:        0.19.0
+Version:        0.20.0
 Release:        1.VERS%{?dist}
 Summary:        CI pipeline management for DCI jobs
 License:        ASL 2.0
@@ -18,6 +18,7 @@ Requires:       dci-queue = %{version}-%{release}
 BuildRequires:  python3-devel
 BuildRequires:  python3-setuptools
 Requires:       python3-PyYAML
+Requires:       python3-jinja2
 # the dataclasses module is only a backport on EL8 / Python 3.6; it is part
 # of the Python standard library on newer distributions
 %if 0%{?rhel} && 0%{?rhel} <= 8
@@ -165,6 +166,10 @@ exit 0
 %attr(2770, dci-queue, dci-queue) /var/lib/dci-queue
 
 %changelog
+* Tue Dec 08 2026 Coding Agent <dcibot@redhat.com> 0.20.0-1
+- dci-github-stream: config-driven event handling with JSON-field match
+  conditions and Jinja templates (breaking configuration format change)
+
 * Tue Dec 08 2026 Coding Agent <dcibot@redhat.com> 0.19.0-1
 - ship a systemd user unit template and an installer for dci-github-stream
 - dci-github-stream: add --check-config and one decision log line per selected rule

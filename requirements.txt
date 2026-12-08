@@ -2,6 +2,7 @@ ansible-core
 ansible-runner
 dciauth
 dciclient
+jinja2
 junit-xml
 jmespath
 selinux

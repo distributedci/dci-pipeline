@@ -751,12 +751,16 @@ configuration.
 $ tail -F /var/log/github-stream.log | dci-github-stream --config ~/.config/dci-pipeline/github-stream.yml
 ```
 
-The tool reads one JSON object per line on its standard input and
-ignores the lines that are not a supported event (a comment on a pull
-request or a pull request event). The configuration is reloaded for
-every event, so the rules can be changed without restarting the tool,
-and a malformed event, an API error or an invalid configuration file is
-logged without stopping the stream.
+The tool reads one JSON object per line on its standard input. Every
+event kind flows through: the raw payload is used as is, with one
+reserved `event_name` key injected from the `x-github-event`/`event`
+keys of the payload, and an event no rule selects is simply ignored.
+The configuration is reloaded for every event, so the rules can be
+changed without restarting the tool, and a malformed event, an API
+error or a configuration file broken after the start is logged without
+stopping the stream. The configuration is validated once before the
+stream is connected: an invalid file stops the tool with a non-zero
+exit status.
 
 The configuration file is `~/.config/dci-pipeline/github-stream.yml` by
 default, a per-user file: several accounts on the same host can each run
@@ -780,11 +784,12 @@ existing debug logs, including commands that are executed.
 `--dry-run` is a preview, not a validation: it performs no GitHub API
 call, runs no shell command (the commands of the rules and the
 `hint_command` are only logged and printed as `+ COMMAND ...` lines), and
-therefore discovers no test hint, so rules whose selectors depend on
-`@hints` may not match the same way as in a real run. Because no API call
-is made, the `file_match` and `ignore_files` selectors cannot be evaluated
-either: the changed files of the pull request are unknown and the
-selectors that need them never match. Authorization is assumed to succeed.
+therefore discovers no test hint, so rules whose conditions use
+`hints_pattern` may not match the same way as in a real run. The
+description and the changed files of the pull request are also unknown
+(only the intended `+ GET` calls are printed), so the conditions on
+`event.pull_request.body` and `event.pull_request.files` match against
+empty values. Authorization is assumed to succeed.
 The pending status is not posted (nothing was launched), it is only
 reported as an intended action in the results.
 
@@ -972,9 +977,9 @@ auth:
 
 commands:
   # dci-auto-launch parses the description of the pull request from its
-  # stdin: a rule running it must set "stdin: pr_body", otherwise no job is
-  # launched.
-  launch: dci-auto-launch @url
+  # stdin: a rule running it must set a stdin template, otherwise no job
+  # is launched.
+  launch: dci-auto-launch {{ event.pull_request.html_url }}
   no-check: |
     send_pending_msg "waiting for a DCI job"
     send_success_msg "SUCCESS"
@@ -987,16 +992,19 @@ repos:
       orgs:
         - dci-labs
     commands:
-      check: dci-pipeline-check @url -p my-pool
+      check: dci-pipeline-check {{ event.pull_request.html_url }} -p my-pool
     rules:
       - name: dci-rerun
-        match: '(?i)^\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: launch
-        stdin: pr_body
+        stdin: "{{ event.pull_request.body }}"
       - name: no-check
-        only_if: '^(opened|synchronize|reopened)$'
-        match_pr_body: '(?i)^\s*Test-Hints?:\s*no-check'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.body =~ (?i)^\s*Test-Hints?:\s*no-check'
         action: run
         command: no-check
 ```
@@ -1005,15 +1013,15 @@ Top level keys:
 
 - `auth`: default authorization of the senders (see below).
 - `commands`: named shell scripts referenced by the rules. A command
-  runs with `bash`, the `@` template variables are expanded, and the
-  `send_pending_msg`, `send_success_msg` and `send_comment` helpers
-  record the actions to perform once the command completed.
-  `dci-auto-launch` parses the description of the pull request from its
-  stdin — a rule running it must set `stdin: pr_body`, otherwise no job
-  is launched. `dci-pipeline-check` does not read stdin and must not be
-  given it.
+  runs with `bash`, its value is a Jinja template expanded with the
+  event, and the `send_pending_msg`, `send_success_msg` and
+  `send_comment` helpers record the actions to perform once the command
+  completed. `dci-auto-launch` parses the description of the pull
+  request from its stdin — a rule running it must set a `stdin`
+  template, otherwise no job is launched. `dci-pipeline-check` does not
+  read stdin and must not be given it.
 - `hint_command`: command returning the handled test hint names, used by
-  the `@hints` template variable (default:
+  the `hints_pattern` template variable (default:
   `dci-auto-launch --list-sections`).
 - `repos`: the repositories handled by the tool.
 
@@ -1039,38 +1047,91 @@ Keys of a rule:
 - `name`: name of the rule, quoted in the refusal comments;
 - `action`: `run` (run a command), `comment` (post a comment) or `ignore`
   (do nothing);
-- `command`: name of the command to run, `stdin`: `none` (default) or
-  `pr_body` to give the description of the pull request to the command.
-  `pr_body` is required by every rule running `dci-auto-launch`, which
-  parses the description of the pull request from its stdin: without it,
-  no job is launched;
-- `comment`: comment to post, before running the command for the `run`
-  action;
+- `command`: name of the command to run; `stdin`: optional Jinja
+  template rendered with the event and given to the command on its
+  standard input, `{{ event.pull_request.body }}` to give the
+  description of the pull request to the command. A rule running
+  `dci-auto-launch`, which parses the description of the pull request
+  from its stdin, must set it: without it, no job is launched. A rule
+  whose `stdin` template is absent or renders to an empty string runs
+  its command without anything on its standard input;
+- `comment`: Jinja template of the comment to post, before running the
+  command for the `run` action;
 - `continue`: keep evaluating the next rules when the rule matched
   (default: `false`);
 - `auth`: authorization of the senders of the comments matched by the
   rule, which the rule inherits from the repository and then from the
-  top level `auth` unless it defines its own; a pull request event is
-  only checked against the `auth` of the rule itself;
-- the selectors, all optional, all of them must match:
-  `match` (comment body, or description of the pull request for a pull
-  request event), `match_pr_body` (description of the pull request),
-  `no_match_pr_body`, `file_match` (files changed by the pull request),
-  `ignore_files` (files removed before `file_match` is evaluated),
-  `ignore_senders`, `only_if` (action of the event), `base_ref`,
-  `match_label`, `merged`.
+  top level `auth` unless it defines its own; an event that is not an
+  `issue_comment` is only checked against the `auth` of the rule itself;
+- `match`: optional list of conditions, all of them must match (see
+  below). A rule without `match` applies to every event of the
+  repository;
+- `pending_description`: Jinja template of the description of the
+  pending status.
 
-The regular expressions of the selectors are searched, not anchored, and
-are case insensitive by default. Use `(?i)` and `(?-i)` to change the case
+### Match conditions
+
+A condition is a `'<path> <op> <value>'` string: the path is a dot
+separated path into the raw payload of the event (for example
+`comment.body`, `pull_request.base.ref`, `sender.login`,
+`repository.full_name`), the operator is one of `==` (equal), `!=`
+(different), `=~` (regular expression) and `!~` (negated regular
+expression), and the value is a Jinja template. One pair of surrounding
+quotes around the value is removed, so `'action == "created"'` and
+`'action == created'` are the same condition.
+
+```YAML
+      - name: dci-rerun
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'sender.login !~ ^dependabot$'
+```
+
+The resolved value is compared through its string form: booleans,
+numbers and null use their JSON form (`true`, `42`, `null`), so
+`'pull_request.merged == true'` works. A path that does not exist in
+the payload never matches, not even with `!=` or `!~`. When the
+resolved value is a list (`pull_request.files`, `pull_request.labels`,
+...), `==` and `=~` are true when ANY element satisfies the operator,
+and `!=`/`!~` when NO element does.
+
+The regular expressions are searched, not anchored, and are case
+insensitive by default. Use `(?i)` and `(?-i)` to change the case
 sensitivity, and `^`/`$` to anchor them. The repository keys are the
 exception: they must match the whole `<org>/<repo>` name.
+
+A rule selecting comment events should gate on `'action == created'`:
+without it, editing or deleting a comment would relaunch the job, since
+every action of every event kind now flows through the tool.
+
+### Event model and pull request enrichment
+
+The conditions and the templates see the raw payload of the event, with
+one reserved `event_name` key injected from the `x-github-event` or
+`event` key of the payload (lowercased, empty when the payload carries
+no event name). The tool does not normalize or filter the events: a
+rule selects what it applies to with its conditions.
+
+The description and the changed files of the pull request are
+lazily enriched so that `event.pull_request.body` and
+`event.pull_request.files` are uniform across the event kinds: for an
+`issue_comment` event, a synthetic `event.pull_request` is merged from
+`issue.pull_request` (url, html_url) and `issue.number`, and the body
+and the files are fetched from the GitHub API the first time a
+condition or a template references them, once per event. For the events
+that already carry a `pull_request` object (pull_request events, review
+comments, ...), the existing body is used as is and only the files are
+fetched on demand. The raw payload read from the stream is never
+mutated. In `--dry-run` mode the fetches are only printed, the body and
+the files resolve to empty values.
 
 ### Rule order
 
 For an event, the tool finds the first repository block matching the
 `<org>/<repo>` name, checks its `skip` flag and its `skip_labels`, and
-then evaluates the rules in order. The first rule whose selectors match
-is applied and the evaluation stops, unless the rule sets
+then evaluates the rules in order. The first rule whose conditions
+match is applied and the evaluation stops, unless the rule sets
 `continue: true`.
 
 ### Authorization
@@ -1081,16 +1142,18 @@ pull request can require the sender to be a member of an organization
 (`auth.collaborator: true`). The authorization is resolved with the
 GitHub API and cached; the cache is keyed on the repository and on the
 sender, so a collaborator of one repository is never trusted on another
-one sharing the same `auth` block. Only the `created` action of an
-`issue_comment` event is handled: editing or deleting a comment never
-dispatches anything. When the sender of a comment is not allowed, a single
-comment is posted (`<sender> unauthorized to call <rule name>`) and
-nothing else is dispatched for the event, not even a later rule.
+one sharing the same `auth` block. When the sender of a comment is not
+allowed, a single comment is posted
+(`<sender> unauthorized to call <rule name>`) and nothing else is
+dispatched for the event, not even a later rule. Use an
+`'action == created'` condition to keep an edited or deleted comment
+from dispatching anything.
 
-The pull request events are authorized differently: the repository and
-the top level `auth` are not inherited, only an explicit `auth` on the
-rule applies, so enabling the authorization on a repository never filters
-its pull request events. A pull request event refused by the `auth` of a
+The events that are not `issue_comment` events are authorized
+differently: the repository and the top level `auth` are not inherited,
+only an explicit `auth` on the rule applies, so enabling the
+authorization on a repository never filters their events. Such an event
+refused by the `auth` of a
 rule is treated as a rule that does not apply: nothing is posted, no
 status is set, and the next rule is evaluated, down to a catch-all rule
 without `auth` if the repository defines one.
@@ -1115,34 +1178,46 @@ voting: in both cases the commit statuses recorded by the command are
 skipped, so a failing command cannot leave a permanent `pending` status
 behind. The comments recorded by the command are still posted.
 
-### Template variables
+### Jinja templates
 
-The commands, the comments, the pending descriptions and the regular
-expressions are expanded with the values of the event:
+The commands, the comments, the pending descriptions, the standard
+inputs and the match values are Jinja templates expanded with the
+event. Two variables are available:
 
-| Variable | Value |
-| --- | --- |
-| `@url` | URL of the pull request |
-| `@repo` | `<org>/<repo>` |
-| `@org` | organization of the repository |
-| `@name` | name of the repository |
-| `@number` | number of the pull request |
-| `@sender` | login of the sender of the event |
-| `@action` | action of the event |
-| `@base_ref` | base branch of the pull request |
-| `@head_ref` | head branch of the pull request |
-| `@sha` | head commit of the pull request |
-| `@hints` | handled test hint names, joined with `\|` and optionally followed by a `+<attr>=<value>` specification |
+- `event`: the raw payload of the event, with the reserved `event_name`
+  key and the lazily enriched `event.pull_request.body` and
+  `event.pull_request.files` (see the event model above), for example
+  `{{ event.pull_request.html_url }}`,
+  `{{ event.repository.full_name }}`,
+  `{{ event.pull_request.head.sha }}` or
+  `{{ event.sender.login }}`;
+- `hints_pattern`: a regular expression fragment matching one of the
+  test hint names returned by `hint_command`, optionally followed by a
+  `+<attr>=<value>` specification, for use inside a regular expression
+  condition: `'pull_request.body =~ ^Test({{ hints_pattern }}):'`.
 
-`@QUEUE` and `@RESOURCE` are left untouched for `dci-queue` and
-`dci-pipeline-check`.
+One filter is available: `shquote` (shlex.quote), to quote a value that
+can contain shell metacharacters in a command — a git branch name can
+contain `$`, backticks or parentheses:
 
-Only the variables of the table are expanded: any other `@token` is left
-as is, so a value like `quay.io/x/y@sha256:...` or `ci@redhat.com` is
-accepted verbatim in a command. The values are substituted literally and
-are not quoted: quote them in the command when they can contain shell
-metacharacters, a git branch name can contain `$`, backticks or
-parentheses.
+```YAML
+commands:
+  check: dci-pipeline-check -b {{ event.pull_request.head.ref | shquote }}
+```
+
+A JSON null renders as an empty string. `@QUEUE` and `@RESOURCE` are
+not Jinja syntax: they are left untouched for `dci-queue` and
+`dci-pipeline-check`, and so is any other plain text such as
+`quay.io/x/y@sha256:...` or `ci@redhat.com`.
+
+The templates are compiled and validated when the configuration is
+loaded: a syntax error, or a reference to a variable other than `event`
+and `hints_pattern`, stops the tool before the stream is connected
+(`--check-config` reports it too). At event time, a template
+referencing a field the event does not carry (for example
+`event.pull_request.html_url` on an event without a pull request)
+raises a render error: the rule is skipped with an error log and the
+stream survives.
 
 The GitHub token is read from the `GITHUB_TOKEN` environment variable,
 or from the `GITHUB_TOKEN=` entry of `~/.config/dci-pipeline/config`.
