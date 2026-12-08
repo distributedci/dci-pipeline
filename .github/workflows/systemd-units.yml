@@ -136,10 +136,16 @@ jobs:
             versions=$(rpmspec -q --qf '%{VERSION}\n' dci-pipeline.spec | sed '/^$/d' | sort -u)
           fi
           setup_version=$(sed -n 's/^ *version="\([^"]*\)".*/\1/p' setup.py)
+          dockerfile_version=$(sed -n 's/^LABEL version="\([^"]*\)".*/\1/p' Dockerfile)
           echo "spec versions:  ${versions}"
           echo "setup version:  ${setup_version}"
+          echo "dockerfile version: ${dockerfile_version}"
           if [ -z "$setup_version" ]; then
             echo "::error::cannot read the version from setup.py"
+            exit 1
+          fi
+          if [ -z "$dockerfile_version" ]; then
+            echo "::error::cannot read the version from the 'LABEL version=\"...\"' line in Dockerfile"
             exit 1
           fi
           if [ "$(printf '%s\n' "$versions" | wc -l)" -ne 1 ]; then
@@ -149,6 +155,10 @@ jobs:
           spec_version="$versions"
           if [ "$spec_version" != "$setup_version" ]; then
             echo "::error::dci-pipeline.spec says $spec_version but setup.py says $setup_version"
+            exit 1
+          fi
+          if [ "$spec_version" != "$dockerfile_version" ]; then
+            echo "::error::dci-pipeline.spec says $spec_version and setup.py says $setup_version but Dockerfile says $dockerfile_version"
             exit 1
           fi
           userunitdir=$(rpm --eval '%{_userunitdir}')
