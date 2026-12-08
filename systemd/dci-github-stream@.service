@@ -25,39 +25,35 @@ WorkingDirectory=%h
 SyslogIdentifier=dci-github-stream-%i
 EnvironmentFile=-%h/.config/dci-pipeline/%i-stream
 # The environment file provides the transport command as
-# DCI_GITHUB_STREAM_SOURCE. Its value is evaluated by bash (not merely
-# expanded) so that quoting, pipes and redirections are honoured. The
-# central ~/.config/dci-pipeline/config file is sourced when readable
-# first, so the transport can reference variables like $MQTT_TOKEN. The
-# value is only ever written by the installer into a 0600 file under
-# $HOME, which is why evaluating it is acceptable. $$ keeps the expansion
-# to bash.
+# DCI_GITHUB_STREAM_SOURCE and, when the installer recorded one, the rules
+# file as DCI_GITHUB_STREAM_RULES. The transport command is evaluated by
+# bash (not merely expanded) so that quoting, pipes and redirections are
+# honoured. The central ~/.config/dci-pipeline/config file is sourced when
+# readable first, so the transport can reference variables like
+# $MQTT_TOKEN. The value is only ever written by the installer into a 0600
+# file under $HOME, which is why evaluating it is acceptable. $$ keeps the
+# expansion to bash.
+# The rules path defaults to %h/.config/dci-pipeline/%i-stream.yml so an
+# older environment file that only carries DCI_GITHUB_STREAM_SOURCE keeps
+# working.
 # Exit status 78 is reported by systemd as a configuration error and is
 # excluded from the restart policy, so a missing transport is a loud
 # failed unit instead of a silent active one.
 #
-# Log sink: the output of the unit goes to a user-owned file
-# (%h/.local/state/log/dci-github-stream/%i.log) *and* to journald. The
-# file is created by this unit itself (mkdir -p), so a hand-installed unit
-# works and a deleted directory self-heals. It is needed because on
-# systemd 239 (EL8) the user journal is kept in volatile storage under
-# /run/log/journal, which only root can read: `journalctl --user -u`
-# fails for the owning user, so journald alone is not usable for them.
-# journald stays the second sink because `tee` also writes to its
-# standard output. `{ ...; } 2>&1 | tee -a` keeps the standard error of
-# the transport in the file, and `set -o pipefail` keeps the exit status
-# of the consumer (ExecMainStatus), so a failure is still reported by
-# systemd. Rotation is a 10 MB size check done here (one .1 generation,
-# no logrotate dependency). The check runs only when this wrapper starts,
-# that is at unit start and at every restart, never while it runs: a
-# long-running healthy instance can grow past 10 MB, and the .1
-# generation then holds everything written up to the next start and is
-# overwritten by the next rotation (only one generation is kept). Restart
-# the unit (systemctl --user restart dci-github-stream@INSTANCE) to force
-# a rotation. Continuous size checking would need a writer in
-# dci-github-stream itself (--log-file plus a logging.handlers
-# .RotatingFileHandler), which is a deliberate non-goal here.
-ExecStart=/bin/bash -c 'if [ -r %h/.config/dci-pipeline/config ]; then set -a; . %h/.config/dci-pipeline/config; set +a; fi; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; logdir=%h/.local/state/log/dci-github-stream; mkdir -p "$${logdir}"; log="$${logdir}/%i.log"; if [ -f "$${log}" ] && [ "$$(wc -c < "$${log}")" -ge 10485760 ]; then mv -f "$${log}" "$${log}.1"; fi; { eval "$${DCI_GITHUB_STREAM_SOURCE}" | dci-github-stream --config %h/.config/dci-pipeline/%i-stream.yml; } 2>&1 | tee -a "$${log}"'
+# Log sink: dci-github-stream writes its output to a user-owned file
+# (%h/.local/state/log/dci-github-stream/%i.log, created by the
+# application itself) with --log-file *and* keeps its standard output, so
+# journald stays the second sink (tagged by SyslogIdentifier=). The file
+# is needed because on systemd 239 (EL8) the user journal is kept in
+# volatile storage under /run/log/journal, which only root can read:
+# `journalctl --user -u` fails for the owning user, so journald alone is
+# not usable for them. The writer rotates the file itself
+# (logging.handlers.RotatingFileHandler): past 10 MB it renames it to
+# <log>.1 and keeps three generations, whether the unit just started or
+# has been running for months. `set -o pipefail` keeps the exit status of
+# the consumer (ExecMainStatus), so a failure is still reported by
+# systemd.
+ExecStart=/bin/bash -c 'set -a; test -r %h/.config/dci-pipeline/config && . %h/.config/dci-pipeline/config; set +a; test -n "$${DCI_GITHUB_STREAM_SOURCE}" || { echo "dci-github-stream@%i: DCI_GITHUB_STREAM_SOURCE is not set, check %h/.config/dci-pipeline/%i-stream" >&2; exit 78; }; set -o pipefail; eval "$${DCI_GITHUB_STREAM_SOURCE}" | exec dci-github-stream --config "$${DCI_GITHUB_STREAM_RULES:-%h/.config/dci-pipeline/%i-stream.yml}" --log-file %h/.local/state/log/dci-github-stream/%i.log'
 Restart=always
 RestartSec=10
 RestartPreventExitStatus=78

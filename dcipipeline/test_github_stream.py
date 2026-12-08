@@ -259,6 +259,18 @@ repos:
         stdin: pr_body
 """
 
+# a valid configuration whose only repository pattern never matches the
+# events fed to the log rotation test
+OTHER_REPO_CONFIG = """
+repos:
+  "dci-labs/other":
+    voting: false
+    rules:
+      - name: unused
+        match: '^/unused'
+        action: ignore
+"""
+
 
 #
 # AC1: event parsing
@@ -2119,7 +2131,7 @@ def test_decision_line_per_selected_rule(tmp_path, caplog):
 
 
 def test_decision_line_reports_effect_none_without_a_match(tmp_path, caplog):
-    caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
+    caplog.set_level(logging.DEBUG, logger=github_stream.LOG.name)
     path = write_config(tmp_path, DECISION_CONFIG)
     github_stream.process_stream(
         [json.dumps(pr_payload(body="nothing to see"))],
@@ -2146,6 +2158,44 @@ def test_decision_line_reports_the_command_exit_code(tmp_path, caplog):
     assert decision_lines(caplog)[0] == (
         "decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=7"
     )
+
+
+def test_log_file_rotates_while_the_writer_runs(tmp_path):
+    config = write_config(tmp_path, "hint_command: ['true']\n" + OTHER_REPO_CONFIG)
+    events = tmp_path / "events.jsonl"
+    events.write_text(
+        "\n".join(
+            json.dumps(comment_payload(body=f"hello {index}")) for index in range(50)
+        )
+        + "\n",
+        encoding="utf-8",
+    )
+    log = tmp_path / "logs" / "github.log"
+    result = github_stream.subprocess.run(
+        [
+            github_stream.sys.executable,
+            github_stream.__file__,
+            "--verbose",
+            "--config",
+            str(config),
+            "--log-file",
+            str(log),
+            "--log-max-bytes",
+            "200",
+            "--log-backups",
+            "2",
+            str(events),
+        ],
+        stdout=github_stream.subprocess.PIPE,
+        stderr=github_stream.subprocess.PIPE,
+        universal_newlines=True,
+    )
+    assert result.returncode == 0, result.stderr
+    # the application owns the file: it creates the directory and rotates on
+    # every write, so two generations appear while it keeps running
+    assert log.is_file()
+    assert (log.parent / (log.name + ".1")).is_file()
+    assert (log.parent / (log.name + ".2")).is_file()
 
 
 # test_github_stream.py ends here

@@ -23,10 +23,12 @@ owns two per-user data files:
   ~/.config/dci-pipeline/<instance>-stream      transport environment file
   ~/.config/dci-pipeline/<instance>-stream.yml  rules of the instance
 
-The environment file only carries DCI_GITHUB_STREAM_SOURCE, the command
-producing the stream of GitHub events (typically mosquitto_sub). The
-GitHub token stays in ~/.config/dci-pipeline/config where
-dci-github-stream reads it, and never goes to the environment file.
+The environment file carries DCI_GITHUB_STREAM_SOURCE, the command
+producing the stream of GitHub events (typically mosquitto_sub), and
+DCI_GITHUB_STREAM_RULES, the rules file selected with --rules (the unit
+falls back to <instance>-stream.yml when it is absent). The GitHub token
+stays in ~/.config/dci-pipeline/config where dci-github-stream reads it,
+and never goes to the environment file.
 
 The installer works on the current user only: it calls systemctl --user
 and loginctl, never sudo, and never copies a unit file around.
@@ -40,7 +42,9 @@ package upgrades the unit of every instance.
 
 The unit writes the output of the stream to a user-owned log file,
 ~/.local/state/log/dci-github-stream/<instance>.log, and to journald.
-The file is what `status` and `logs` read: on systemd 239 (EL8) the user
+dci-github-stream owns that file: it rotates it at 10 MB and keeps three
+generations, so a long-running instance never grows without bound. The
+file is what `status` and `logs` read: on systemd 239 (EL8) the user
 journal is volatile and only root can read it, so `journalctl --user`
 is not usable by the owning user.
 
@@ -70,11 +74,13 @@ import shlex
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 PROG = "dci-install-github-stream-service"
 DEFAULT_INSTANCE = "github"
 ENV_VAR = "DCI_GITHUB_STREAM_SOURCE"
+RULES_VAR = "DCI_GITHUB_STREAM_RULES"
 UNIT_TEMPLATE = "dci-github-stream@.service"
 UNIT_PREFIX = "dci-github-stream"
 # directory of the unit template to use instead of the installed one,
@@ -83,10 +89,11 @@ UNIT_DIR_ENV = "DCI_GITHUB_STREAM_UNIT_DIR"
 CONFIG_SUBDIR = Path(".config") / "dci-pipeline"
 # the unit writes its output to this user-owned directory below the home
 STATE_LOG_SUBDIR = Path(".local") / "state" / "log" / UNIT_PREFIX
-# rotation threshold of the log file; mirrors the 10485760 byte check of
-# the ExecStart wrapper of the unit template, which renames the file to
-# <log>.1 (one generation) at the next start when it is already that big
+# default rotation threshold and number of generations of the log file;
+# dci-github-stream --log-file owns the rotation (RotatingFileHandler), so
+# these values are only mirrored here for display
 LOG_MAX_BYTES = 10 * 1024 * 1024
+LOG_BACKUPS = 3
 # how much of the tail of the log file last_log_line() reads at most
 LOG_TAIL_BYTES = 4096
 INSTANCE_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]*$")
@@ -99,10 +106,16 @@ UNIT_DIRS = (
 # 78 is the conventional "configuration error" exit status, also used by
 # the unit template for a missing transport command
 EXIT_CONFIG = 78
+# delay between two polls of the unit state after a start/restart
+POLL_INTERVAL = 1.0
 
 
 class InstallerError(Exception):
     "raised when the installer cannot do what was asked"
+
+    def __init__(self, message, returncode=1):
+        super().__init__(message)
+        self.returncode = returncode
 
 
 #
@@ -223,8 +236,8 @@ def linger_enabled(user=None):
     return result.stdout.strip().lower() == "yes"
 
 
-def read_source(path):
-    "return the transport command recorded in an environment file"
+def read_env_value(path, key):
+    "return the value of a variable recorded in an environment file"
     if not path.is_file():
         return ""
     try:
@@ -235,8 +248,8 @@ def read_source(path):
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
-        key, _, value = line.partition("=")
-        if key.strip() != ENV_VAR:
+        name, _, value = line.partition("=")
+        if name.strip() != key:
             continue
         try:
             return " ".join(shlex.split(value))
@@ -245,9 +258,22 @@ def read_source(path):
     return ""
 
 
-def env_content(source):
-    "return the exact content of the environment file for a transport"
-    return f"{ENV_VAR}={shlex.quote(source.strip())}\n"
+def read_source(path):
+    "return the transport command recorded in an environment file"
+    return read_env_value(path, ENV_VAR)
+
+
+def read_rules(path):
+    "return the rules file recorded in an environment file, if any"
+    return read_env_value(path, RULES_VAR)
+
+
+def env_content(source, rules):
+    "return the exact content of the environment file for an instance"
+    return (
+        f"{ENV_VAR}={shlex.quote(source.strip())}\n"
+        f"{RULES_VAR}={shlex.quote(str(rules))}\n"
+    )
 
 
 def read_env_content(path):
@@ -303,6 +329,28 @@ def service_state(instance):
     }
 
 
+def rotated_log_file(instance):
+    "return the first rotated generation of the log file of an instance"
+    path = log_file(instance)
+    return path.with_name(path.name + ".1")
+
+
+def wait_for_active(instance, attempts=5):
+    """poll the unit state until it is active, return its last known state
+
+    A unit that systemd accepted but that immediately died (bad rules,
+    missing binary) is reported as inactive so install can fail loudly
+    instead of claiming success.
+    """
+    state = service_state(instance)
+    for _ in range(max(1, attempts) - 1):
+        if state["active"]:
+            break
+        time.sleep(POLL_INTERVAL)
+        state = service_state(instance)
+    return state
+
+
 def read_last_line(path):
     """return the last non-empty line of a file, reading only its tail
 
@@ -328,14 +376,43 @@ def read_last_line(path):
     return lines[-1] if lines else ""
 
 
+def read_last_lines(path, count):
+    """return at most the last count lines of a file, reading only its tail
+
+    The file is read backwards in LOG_TAIL_BYTES chunks, so a 10 MB log file
+    costs a few reads instead of being loaded entirely.
+    """
+    count = max(1, count)
+    with path.open("rb") as stream:
+        stream.seek(0, os.SEEK_END)
+        position = stream.tell()
+        data = b""
+        while position > 0:
+            step = min(position, LOG_TAIL_BYTES)
+            position -= step
+            stream.seek(position)
+            data = stream.read(step) + data
+            if data.count(b"\n") > count:
+                break
+    lines = data.decode("utf-8", "replace").splitlines()
+    if position > 0 and len(lines) > 1:
+        # the first line of the window is probably truncated
+        lines = lines[1:]
+    return lines[-count:]
+
+
 def last_log_line(instance):
     """return the last log line of the unit of an instance
 
-    The user-owned log file written by the unit is the primary source; the
-    journal is only consulted when the file is missing or empty, because
-    on systemd 239 the user journal is volatile and only readable by root.
+    The user-owned log file written by the unit is the primary source; its
+    first rotated generation is read when the active file is missing or
+    empty (right after a rotation). The journal is only consulted when both
+    are empty, because on systemd 239 the user journal is volatile and only
+    readable by root.
     """
     line = read_last_line(log_file(instance))
+    if not line:
+        line = read_last_line(rotated_log_file(instance))
     if line:
         return line
     result = run(
@@ -372,7 +449,7 @@ def describe_log_file(path):
         return f"{path} (missing)"
     text = f"{path} ({format_size(size)})"
     if size >= LOG_MAX_BYTES:
-        text += " (rotates to .1 at the next start)"
+        text += f" (rotated at 10 MB, {LOG_BACKUPS} generations)"
     return text
 
 
@@ -380,7 +457,8 @@ def collect_status(instance):
     "return the status of an instance as a dictionary"
     user = current_user()
     env = env_file(instance)
-    rules = rules_file(instance)
+    recorded_rules = read_rules(env)
+    rules = Path(recorded_rules) if recorded_rules else rules_file(instance)
     status = service_state(instance)
     status.update(
         {
@@ -455,16 +533,17 @@ def dry_run(args):
     return bool(getattr(args, "dry_run", False))
 
 
-def print_install_plan(instance, env, source, template, args):
+def print_install_plan(instance, env, source, rules, template, args):
     "print what install would do, without doing it"
     unit = unit_name(instance)
     user = current_user()
     try:
-        unchanged = read_env_content(env) == env_content(source)
+        unchanged = read_env_content(env) == env_content(source, rules)
     except OSError:
         unchanged = False
     print("dry run:        no file is written and no systemd command is run")
     print(f"env file:       {env} ({'unchanged' if unchanged else 'would be written'})")
+    print(f"rules:          {rules}")
     print(f"log file:       {log_file(instance)}")
     print(f"transport:      {source}")
     print(f"unit template:  {template}")
@@ -482,6 +561,7 @@ def print_uninstall_plan(instance):
     unit = unit_name(instance)
     print("dry run:        no systemd command is run and no file is removed")
     print(f"systemctl --user disable --now {unit}")
+    print(f"kept file:      {log_file(instance)}")
     print(f"kept file:      {rules_file(instance)}")
     print(f"kept file:      {env_file(instance)}")
 
@@ -496,13 +576,14 @@ def command_check_rules(rules):
     checker = shutil.which("dci-github-stream")
     if checker is None:
         raise InstallerError(
-            "dci-github-stream not found in PATH: install dci-pipeline >= 0.18.0"
+            "dci-github-stream not found in PATH: install dci-pipeline >= 0.19.0"
         )
     result = run([checker, "--check-config", "--config", str(rules)])
     if result.returncode != 0:
         sys.stderr.write(result.stderr)
         raise InstallerError(
-            f"{rules}: the configuration is invalid, nothing was installed"
+            f"{rules}: the configuration is invalid, nothing was installed",
+            EXIT_CONFIG,
         )
 
 
@@ -513,14 +594,16 @@ def command_install(args):
     if not rules.is_file():
         raise InstallerError(
             f"{rules}: rules file not found: write the configuration of the "
-            "instance there first"
+            "instance there first",
+            EXIT_CONFIG,
         )
     template = find_unit_template()
     if template is None:
         searched = ", ".join(str(path) for path in unit_template_dirs())
         raise InstallerError(
             f"{UNIT_TEMPLATE} not found (looked in {searched}): "
-            "install dci-pipeline >= 0.18.0"
+            "install dci-pipeline >= 0.19.0",
+            EXIT_CONFIG,
         )
     # nothing is written and no systemd command is run before the rules
     # are known to be valid
@@ -534,11 +617,12 @@ def command_install(args):
             f"{ENV_VAR} in {env}"
         )
     if dry_run(args):
-        print_install_plan(instance, env, source, template, args)
+        print_install_plan(instance, env, source, rules, template, args)
         return 0
 
-    written = write_env_file(env, env_content(source))
+    written = write_env_file(env, env_content(source, rules))
     print(f"env file:       {env} ({'written' if written else 'unchanged'})")
+    print(f"rules:          {rules}")
     print(f"log file:       {log_file(instance)}")
 
     reload_result = systemctl("daemon-reload")
@@ -573,6 +657,13 @@ def command_install(args):
                 f"systemctl --user {verb} {unit} failed: "
                 f"{started.stderr.strip() or 'unknown error'}"
             )
+        state = wait_for_active(instance)
+        if not state["active"]:
+            raise InstallerError(
+                f"{unit} is not active after start ({state['state']}): run "
+                f"'{PROG} --instance {instance} logs' or "
+                f"'journalctl --user-unit {unit}'"
+            )
     print(f"service:        {unit} {action}")
 
     user = current_user()
@@ -603,21 +694,28 @@ def command_logs(args):
     is exactly why the unit writes this file.
     """
     path = log_file(args.instance)
+    if not path.is_file() or path.stat().st_size == 0:
+        # right after a rotation the active file is missing or empty and the
+        # last lines live in the first generation
+        rotated = rotated_log_file(args.instance)
+        if rotated.is_file():
+            path = rotated
     if not path.is_file():
         print(
-            f"{PROG}: {path}: no log file yet: start the unit and check "
-            f"'systemctl --user status {unit_name(args.instance)}'",
+            f"{PROG}: {log_file(args.instance)}: no log file yet: start the "
+            f"unit and check 'systemctl --user status "
+            f"{unit_name(args.instance)}'",
             file=sys.stderr,
         )
         return 1
     count = max(1, args.lines)
     if not args.follow:
         try:
-            text = path.read_text(encoding="utf-8", errors="replace")
+            lines = read_last_lines(path, count)
         except OSError as exc:
             print(f"{PROG}: {path}: {exc}", file=sys.stderr)
             return 1
-        for line in text.splitlines()[-count:]:
+        for line in lines:
             print(line)
         return 0
     try:
@@ -643,6 +741,7 @@ def command_uninstall(args):
         )
         return 1
     print(f"unit:           {unit} disabled and stopped")
+    print(f"kept file:      {log_file(instance)}")
     print(f"kept file:      {rules_file(instance)}")
     print(f"kept file:      {env_file(instance)}")
     return 0
@@ -787,7 +886,7 @@ def main(argv=None):
         return args.func(args)
     except InstallerError as exc:
         print(f"{PROG}: {exc}", file=sys.stderr)
-        return 1
+        return exc.returncode
 
 
 if __name__ == "__main__":

@@ -67,7 +67,9 @@ the same event. effect=none is reported when no rule matched.
 import argparse
 import json
 import logging
+import logging.handlers
 import os
+import pathlib
 import re
 import shlex
 import subprocess
@@ -1429,7 +1431,7 @@ def log_decision(event, results):
     repo = event.get("repo") or "-"
     action = event.get("action") or "-"
     if not results:
-        LOG.info(
+        LOG.debug(
             "decision: repo=%s action=%s rule=- effect=%s rc=-",
             repo,
             action,
@@ -1551,6 +1553,29 @@ def main(argv=None):
         ),
     )
     parser.add_argument(
+        "--log-file",
+        default=None,
+        metavar="PATH",
+        help=(
+            "append the decision/event log to a file with size-based rotation "
+            "(journald/stdout stays the second sink)"
+        ),
+    )
+    parser.add_argument(
+        "--log-max-bytes",
+        type=int,
+        default=10485760,
+        metavar="N",
+        help="rotate --log-file when it grows past N bytes (default: 10485760)",
+    )
+    parser.add_argument(
+        "--log-backups",
+        type=int,
+        default=3,
+        metavar="N",
+        help="number of rotated --log-file generations to keep (default: 3)",
+    )
+    parser.add_argument(
         "--check-config",
         action="store_true",
         help=(
@@ -1567,9 +1592,24 @@ def main(argv=None):
     )
     args = parser.parse_args(argv[1:])
 
+    handlers = [logging.StreamHandler()]
+    if args.log_file:
+        # the writer owns the file: the handler rotates it on every write, so
+        # a long-running instance never grows past --log-max-bytes
+        log_path = pathlib.Path(args.log_file)
+        log_path.parent.mkdir(parents=True, exist_ok=True)
+        handlers.append(
+            logging.handlers.RotatingFileHandler(
+                log_path,
+                maxBytes=args.log_max_bytes,
+                backupCount=args.log_backups,
+                encoding="utf-8",
+            )
+        )
     logging.basicConfig(
         level=logging.DEBUG if args.verbose else logging.INFO,
         format="%(asctime)s %(levelname)s %(message)s",
+        handlers=handlers,
     )
     if args.check_config:
         return check_config(args.config)

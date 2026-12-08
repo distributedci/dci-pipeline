@@ -49,19 +49,26 @@ jobs:
             exit 1
           fi
 
-      - name: Check the unit evaluates the transport and sources the central config
+      - name: Check the unit evaluates the transport and hands the log file to the writer
         run: |
           unit=systemd/dci-github-stream@.service
           for expected in \
             'eval "$${DCI_GITHUB_STREAM_SOURCE}"' \
             '. %h/.config/dci-pipeline/config' \
-            'tee -a' \
+            '--log-file' \
+            '$${DCI_GITHUB_STREAM_RULES:-' \
             '%h/.local/state/log/dci-github-stream'; do
             if ! grep -qF "$expected" "$unit"; then
               echo "::error::$unit is missing $expected"
               exit 1
             fi
           done
+          # the application owns the log file and rotates it on every write,
+          # so the wrapper must not tee or rotate it itself
+          if grep -qF 'tee' "$unit"; then
+            echo "::error::$unit must not tee the output into the log file"
+            exit 1
+          fi
 
       - name: Check the unit avoids the systemd 239 breakage
         run: |
@@ -99,6 +106,7 @@ jobs:
           python3.6 setup.py install
           python3.6 -c 'import dcipipeline.github_stream, dcipipeline.github_stream_service'
           dci-github-stream --help > /dev/null
+          dci-install-github-stream-service --help > /dev/null
           bash tools/dci-install-github-stream-service --help > /dev/null
 
   packaging:

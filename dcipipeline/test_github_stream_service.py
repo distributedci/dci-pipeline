@@ -99,6 +99,24 @@ echo "dci-github-stream@github: waiting for events"
 exit 0
 """
 
+# systemctl that accepts start but reports the unit as failed afterwards
+DYING_SYSTEMCTL = """#!/bin/sh
+echo "systemctl $*" >> "$FAKE_LOG"
+cmd=""
+for arg in "$@"; do
+    case "$arg" in
+        --user|--quiet|--now) ;;
+        *) cmd="$arg"; break ;;
+    esac
+done
+case "$cmd" in
+    is-active) echo failed; exit 3 ;;
+    is-enabled) echo enabled; exit 0 ;;
+    start|restart) exit 0 ;;
+esac
+exit 0
+"""
+
 GITHUB_STREAM = """#!/bin/sh
 echo "dci-github-stream $*" >> "$FAKE_LOG"
 exit "${FAKE_CHECK_RC:-0}"
@@ -187,6 +205,7 @@ def test_install_writes_a_private_env_file_and_enables_the_unit(sandbox, capsys)
     env = service.env_file(service.DEFAULT_INSTANCE)
     assert env.read_text(encoding="utf-8") == (
         f"{service.ENV_VAR}={shlex.quote(SOURCE)}\n"
+        f"{service.RULES_VAR}={shlex.quote(str(rules))}\n"
     )
     assert stat.S_IMODE(env.stat().st_mode) == 0o600
     calls = sandbox.calls()
@@ -244,6 +263,22 @@ def test_install_keeps_an_existing_transport(sandbox):
     assert service.read_source(service.env_file("github")) == SOURCE
 
 
+def test_install_fails_when_the_unit_dies_immediately(sandbox, monkeypatch, capsys):
+    rules = sandbox.write_rules()
+    monkeypatch.setattr(service, "POLL_INTERVAL", 0)
+    (sandbox.bin / "systemctl").write_text(DYING_SYSTEMCTL, encoding="utf-8")
+    assert (
+        service.main(
+            ["prog", "install", "--source", SOURCE, "--linger", "--rules", str(rules)]
+        )
+        != 0
+    )
+    err = capsys.readouterr().err
+    assert "is not active after start" in err
+    assert "logs" in err
+    assert f"journalctl --user-unit {service.unit_name('github')}" in err
+
+
 def test_install_rejects_an_invalid_configuration_without_side_effects(
     sandbox, monkeypatch, capsys
 ):
@@ -268,7 +303,7 @@ def test_install_requires_the_unit_template(sandbox, capsys):
     )
     err = capsys.readouterr().err
     assert service.UNIT_TEMPLATE in err
-    assert "install dci-pipeline >= 0.18.0" in err
+    assert "install dci-pipeline >= 0.19.0" in err
     assert not service.env_file("github").exists()
     assert not sandbox.calls_with("systemctl ")
 
@@ -375,6 +410,7 @@ def test_uninstall_keeps_the_data_files(sandbox, capsys):
     assert service.env_file("github").is_file()
     assert str(rules) in out
     assert str(service.env_file("github")) in out
+    assert str(service.log_file("github")) in out
 
 
 def test_installer_never_uses_sudo_and_writes_only_in_the_home(sandbox):
@@ -451,11 +487,12 @@ def test_the_unit_template_is_shipped_and_referenced():
     assert "/home" not in unit
     assert 'eval "$${DCI_GITHUB_STREAM_SOURCE}"' in unit
     assert ". %h/.config/dci-pipeline/config" in unit
-    # the unit writes a user-owned log file and keeps journald as a second
-    # sink; LogsDirectory=/StandardOutput=append: are unusable on 239
-    assert "logdir=%h/.local/state/log/dci-github-stream" in unit
-    assert 'tee -a "$${log}"' in unit
-    assert "10485760" in unit
+    # the application writes and rotates the user-owned log file itself;
+    # journald stays a second sink through the standard output
+    assert "--log-file" in unit
+    assert "%h/.local/state/log/dci-github-stream" in unit
+    assert "$${DCI_GITHUB_STREAM_RULES:-" in unit
+    assert "tee" not in unit
     assert "LogsDirectory=" not in unit
     assert "StandardOutput=append:" not in unit
 
@@ -530,6 +567,44 @@ def test_install_accepts_config_as_an_alias_of_rules(sandbox):
     assert f"dci-github-stream --check-config --config {rules}" in sandbox.calls()
 
 
+def test_install_records_the_rules_path_used_by_the_unit(sandbox, capsys):
+    sandbox.write_rules()
+    alt = sandbox.root / "alt.yml"
+    alt.write_text(RULES, encoding="utf-8")
+    assert (
+        service.main(
+            ["prog", "install", "--source", SOURCE, "--linger", "--rules", str(alt)]
+        )
+        == 0
+    )
+    env = service.env_file("github")
+    assert f"{service.RULES_VAR}={shlex.quote(str(alt))}" in env.read_text(
+        encoding="utf-8"
+    )
+    assert f"rules:          {alt}" in capsys.readouterr().out
+    # the unit consumes the recorded path at runtime, not only --check-config
+    unit = (ROOT / "systemd" / service.UNIT_TEMPLATE).read_text(encoding="utf-8")
+    assert "$${DCI_GITHUB_STREAM_RULES:-" in unit
+    capsys.readouterr()
+    assert service.main(["prog", "status", "--json"]) == 0
+    status = json.loads(capsys.readouterr().out)
+    assert status["rules"] == str(alt)
+    assert status["rules_exists"] is True
+
+
+def test_status_falls_back_to_the_default_rules_file(sandbox, capsys):
+    # an environment file with only DCI_GITHUB_STREAM_SOURCE keeps resolving
+    # to <instance>-stream.yml
+    env = service.env_file("github")
+    env.parent.mkdir(parents=True, exist_ok=True)
+    env.write_text(f"{service.ENV_VAR}={shlex.quote(SOURCE)}\n", encoding="utf-8")
+    sandbox.write_rules()
+    assert service.main(["prog", "status", "--json"]) == 1
+    status = json.loads(capsys.readouterr().out)
+    assert status["rules"] == str(service.rules_file("github"))
+    assert status["source"] == SOURCE
+
+
 def test_uninstall_dry_run_keeps_the_unit_enabled(sandbox, capsys):
     rules = sandbox.write_rules()
     assert (
@@ -568,7 +643,9 @@ def stream_log(instance="github"):
     return path.read_text(encoding="utf-8")
 
 
-def capture_stream_transport(sandbox, source, config=None, config_mode=None):
+def capture_stream_transport(
+    sandbox, source, config=None, config_mode=None, rules=None
+):
     """run the ExecStart bash body and a dci-github-stream that records stdin
 
     Return the completed process and the bytes dci-github-stream received.
@@ -581,13 +658,31 @@ def capture_stream_transport(sandbox, source, config=None, config_mode=None):
             config_path.chmod(config_mode)
     captured = sandbox.state / "stream"
     stream = sandbox.bin / "dci-github-stream"
+    # mimic the real writer: dci-github-stream appends its own output to the
+    # file given by --log-file, creating the directory, and keeps writing to
+    # its standard output so journald stays the second sink
     stream.write_text(
-        '#!/bin/sh\ncat > "$FAKE_STATE/stream"\necho "stream done"\n',
+        "#!/bin/sh\n"
+        'log=""\n'
+        'prev=""\n'
+        'for arg in "$@"; do\n'
+        '    if [ "$prev" = "--log-file" ]; then log="$arg"; fi\n'
+        '    prev="$arg"\n'
+        "done\n"
+        'printf \'%s\\n\' "$@" > "$FAKE_STATE/stream-args"\n'
+        'cat > "$FAKE_STATE/stream"\n'
+        'echo "stream done"\n'
+        'if [ -n "$log" ]; then\n'
+        '    mkdir -p "$(dirname "$log")"\n'
+        '    echo "stream done" >> "$log"\n'
+        "fi\n",
         encoding="utf-8",
     )
     stream.chmod(0o755)
     environment = dict(os.environ)
     environment[service.ENV_VAR] = source
+    if rules is not None:
+        environment[service.RULES_VAR] = str(rules)
     result = subprocess.run(
         ["bash", "-c", unit_execstart_body(sandbox.home)],
         env=environment,
@@ -640,30 +735,33 @@ def test_unit_transport_tolerates_a_missing_or_unreadable_central_config(
     assert data == "literal\n"
 
 
-def test_unit_exit_status_survives_tee(sandbox):
-    # { ...; } 2>&1 | tee -a keeps the exit status through pipefail, and the
-    # standard error of the transport reaches both the file and journald
+def test_unit_exit_status_survives_the_pipe(sandbox):
+    # pipefail keeps the exit status of the transport through the pipe, so a
+    # failing transport is still reported by systemd (ExecMainStatus); its
+    # standard error goes to journald, the second sink
     source = "sh -c 'echo boom >&2; exit 3'"
     result, _ = capture_stream_transport(sandbox, source)
     assert result.returncode == 3
-    assert "boom" in stream_log()
-    assert "boom" in result.stdout
+    assert "boom" in result.stderr
+    assert "stream done" in result.stdout
 
 
-def test_unit_rotates_the_log_file(sandbox):
-    log = service.log_file("github")
-    log.parent.mkdir(parents=True, exist_ok=True)
-    with log.open("wb") as stream:
-        stream.seek(service.LOG_MAX_BYTES - 1)
-        stream.write(b"\n")
-    assert log.stat().st_size == service.LOG_MAX_BYTES
-    result, _ = capture_stream_transport(sandbox, "printf '%s\\n' rotated")
+def test_unit_uses_the_rules_path_recorded_in_the_env_file(sandbox):
+    alt = sandbox.root / "alt.yml"
+    alt.write_text(RULES, encoding="utf-8")
+    result, _ = capture_stream_transport(sandbox, "printf '%s\\n' event", rules=alt)
     assert result.returncode == 0, result.stderr
-    rotated = log.with_name(log.name + ".1")
-    assert rotated.is_file()
-    assert rotated.stat().st_size >= service.LOG_MAX_BYTES
-    # a fresh log file is opened and receives the new output
-    assert stream_log() == "stream done\n"
+    arguments = (sandbox.state / "stream-args").read_text(encoding="utf-8")
+    assert arguments.splitlines()[:2] == ["--config", str(alt)]
+
+
+def test_unit_falls_back_to_the_default_rules_file(sandbox):
+    # an older environment file only carries DCI_GITHUB_STREAM_SOURCE; the
+    # :- default of the unit keeps it working
+    result, _ = capture_stream_transport(sandbox, "printf '%s\\n' event")
+    assert result.returncode == 0, result.stderr
+    arguments = (sandbox.state / "stream-args").read_text(encoding="utf-8")
+    assert arguments.splitlines()[:2] == ["--config", str(service.rules_file("github"))]
 
 
 def test_last_log_line_reads_the_log_file_without_journalctl(sandbox):
@@ -687,6 +785,26 @@ def test_last_log_line_falls_back_to_the_journal(sandbox):
         "dci-github-stream@github: waiting for events"
     )
     assert sandbox.calls_with("journalctl --user -u dci-github-stream@github")
+
+
+def test_last_log_line_falls_back_to_the_rotated_file(sandbox):
+    log = service.log_file("github")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("", encoding="utf-8")
+    rotated = service.rotated_log_file("github")
+    rotated.write_text("previous\nlast of the rotated file\n", encoding="utf-8")
+    assert service.last_log_line("github") == "last of the rotated file"
+    assert not sandbox.calls_with("journalctl ")
+
+
+def test_logs_reads_the_rotated_file_when_the_active_one_is_empty(sandbox, capsys):
+    log = service.log_file("github")
+    log.parent.mkdir(parents=True, exist_ok=True)
+    log.write_text("", encoding="utf-8")
+    rotated = service.rotated_log_file("github")
+    rotated.write_text("old 1\nold 2\n", encoding="utf-8")
+    assert service.main(["prog", "logs", "--lines", "1"]) == 0
+    assert capsys.readouterr().out.splitlines() == ["old 2"]
 
 
 def test_status_reports_the_log_file(sandbox, capsys):

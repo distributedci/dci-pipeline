@@ -826,13 +826,14 @@ by a name, `github` by default, and uses two per-user data files:
 - `~/.config/dci-pipeline/<instance>-stream.yml`: the rules, written by
   hand, as described in this section.
 - `~/.config/dci-pipeline/<instance>-stream`: the transport environment
-  file, written by the installer. It only carries
+  file, written by the installer. It carries
   `DCI_GITHUB_STREAM_SOURCE`, the command producing the stream (for
-  example `mosquitto_sub -h mqtt.example.com -t github/webhooks`). The
-  value is evaluated by bash, so arguments, pipes and quoting work as in
-  a shell. The GitHub token never goes in this file: `dci-github-stream`
-  reads `GITHUB_TOKEN` from its environment or from the `GITHUB_TOKEN=`
-  line of `~/.config/dci-pipeline/config`.
+  example `mosquitto_sub -h mqtt.example.com -t github/webhooks`), and
+  `DCI_GITHUB_STREAM_RULES`, the rules file selected with `--rules`. The
+  transport value is evaluated by bash, so arguments, pipes and quoting
+  work as in a shell. The GitHub token never goes in this file:
+  `dci-github-stream` reads `GITHUB_TOKEN` from its environment or from
+  the `GITHUB_TOKEN=` line of `~/.config/dci-pipeline/config`.
 
 Install an instance, look at its state and remove it:
 
@@ -863,19 +864,28 @@ $ chmod 600 ~/.config/dci-pipeline/config
 `install` validates the rules with `dci-github-stream --check-config`
 before writing anything or calling systemd, refuses to run when the unit
 template is missing (that is, when the installed `dci-pipeline` is older
-than 0.18.0), writes the environment file byte for byte with mode 0600
-(nothing is rewritten when the transport did not change), reloads the
-user manager, enables the unit and starts it only when it is not already
-running. It never uses `sudo` and never restarts a running unit unless
-`--restart` is given.
+than 0.19.0), writes the environment file byte for byte with mode 0600
+(nothing is rewritten when the transport and the rules path did not
+change), reloads the user manager, enables the unit and starts it only
+when it is not already running. `--rules` (or its `--config` alias) is
+not only validated: its path is recorded as `DCI_GITHUB_STREAM_RULES` in
+the environment file and the unit passes it to `dci-github-stream`, so
+`--check-config` validates exactly the file the running service uses.
+When the environment file has no `DCI_GITHUB_STREAM_RULES` line, the unit
+falls back to `~/.config/dci-pipeline/<instance>-stream.yml`, which keeps
+the older environment files working. The installer never uses `sudo` and
+never restarts a running unit unless `--restart` is given. After a
+`start`/`restart` it polls the unit for a few seconds: a unit that dies
+immediately makes `install` fail with the `logs` and `journalctl`
+commands to run, instead of reporting a success.
 
 Every sub-command accepts the global `--dry-run` option: it prints the
-planned actions (environment file path and transport, unit template path,
-the `systemctl --user daemon-reload`, `enable` and `start` commands, and
-the linger state) but writes no file and runs no `systemctl`/`loginctl`
-command. The `--check-config` validation still runs, so a broken rules
-file makes `--dry-run` fail with a non-zero exit status and the same
-message as a real install.
+planned actions (environment file path, transport and rules path, unit
+template path, the `systemctl --user daemon-reload`, `enable` and `start`
+commands, and the linger state) but writes no file and runs no
+`systemctl`/`loginctl` command. The `--check-config` validation still
+runs, so a broken rules file makes `--dry-run` fail with a non-zero exit
+status and the same message as a real install.
 
 A user service stops at logout unless its user has linger enabled. Pass
 `--linger` to `install` to try enabling it; when linger stays disabled
@@ -902,8 +912,7 @@ service and the file is the one to read: on systemd 239 (EL8) the user
 journal lives in volatile storage under `/run/log/journal`, which only
 root can read, so `journalctl --user -u dci-github-stream@<instance>`
 returns nothing for the owning user. `logs` prints the tail of
-`~/.local/state/log/dci-github-stream/<instance>.log` (the unit creates
-the directory itself, and recreates it when it is deleted):
+`~/.local/state/log/dci-github-stream/<instance>.log`:
 
 ```ShellSession
 $ dci-install-github-stream-service logs -f
@@ -911,26 +920,19 @@ decision: repo=dci-labs/grout action=opened rule=0 effect=run rc=0
 ```
 
 `logs --lines N` prints the last N lines (20 by default) without
-following. Rotation is evaluated when the unit starts (and on each
-restart), not while it runs: the wrapper renames the file to
-`<instance>.log.1` when it is already 10 MB at that moment and opens a
-fresh file, keeping one generation only. A healthy daemon started once by
-linger can therefore grow past 10 MB — at roughly 150 B per event, that is
-years of events — and stop/restarting the unit forces a rotation:
+following, reading only the tail of the file. `dci-github-stream` owns
+and rotates that file itself (`--log-file` plus a
+`logging.handlers.RotatingFileHandler`): past 10 MB it renames it to
+`<instance>.log.1` and keeps three generations, so a long-running
+instance never grows without bound. `.1`/`.2`/`.3` are written while the
+service runs, without a restart. `logs` and `logs --follow` survive a
+rotation: `tail -F` re-opens the file by name, and when the active file is
+missing or empty (right after a rotation) `logs` reads the first
+generation.
 
-```ShellSession
-$ systemctl --user restart dci-github-stream@<instance>
-```
-
-A lossless alternative would be for `dci-github-stream` itself to own the
-file (`--log-file` plus a `logging.handlers.RotatingFileHandler`), so the
-size is checked on every write; that is a deliberate non-goal of this
-change, which keeps the wrapper-only approach and no logrotate/RPM
-dependency.
-
-journald stays a second sink: `tee` also writes to the standard output of
-the unit, and `SyslogIdentifier=` keeps the entries tagged. On systemd
-239, splitting the journal by user requires persistent storage
+journald stays a second sink: `dci-github-stream` keeps writing to its
+standard output, and `SyslogIdentifier=` keeps the entries tagged. On
+systemd 239, splitting the journal by user requires persistent storage
 (`Storage=persistent` in `journald.conf`) and root rights, so reading the
 second copy means:
 
@@ -1996,9 +1998,12 @@ and `logs --follow` streams new ones with `tail -F` (it re-opens the file
 by name, so a rotation to `<instance>.log.1` does not stop it); both read
 the file, never the journal, so no privilege is needed.
 `--rules` points `install` at another rules file (`--config` is an
-alias). `--dry-run` prints the planned actions of the sub-command without
-writing a file nor running `systemctl`/`loginctl`; the rules validation
-still runs.
+alias): its path is validated with `--check-config`, recorded in the
+environment file as `DCI_GITHUB_STREAM_RULES` and then used by the unit,
+so the running service reads the file that was validated. Without it the
+unit reads `~/.config/dci-pipeline/<instance>-stream.yml`. `--dry-run`
+prints the planned actions of the sub-command without writing a file nor
+running `systemctl`/`loginctl`; the rules validation still runs.
 
 The installer only works on the current user: it calls `systemctl --user`
 and `loginctl`, never `sudo`, and it writes nothing outside the home
