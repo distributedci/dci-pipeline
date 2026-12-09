@@ -330,12 +330,34 @@ def parse_match_string(text, where):
 
 
 def _event_name(payload):
-    "return the lowercased GitHub event name carried by the payload, if any"
+    """return the lowercased GitHub event name carried by the payload, if any.
+
+    The production event stream carries payloads with no event-name key:
+    in that case fall back to the structural signature of an issue
+    comment (an issue and a comment object), so that the legacy behavior
+    of the issue comment events (synthetic pull request data, auth
+    inheritance) keeps working. An explicit event-name key always wins.
+    """
     for key, value in payload.items():
         if isinstance(key, str) and key.lower() in EVENT_NAME_KEYS:
             if isinstance(value, str):
                 return value.strip().lower()
+    if isinstance(payload.get("issue"), dict) and isinstance(
+        payload.get("comment"), dict
+    ):
+        return KIND_COMMENT
     return ""
+
+
+def _missing_variable(exc):
+    "name the missing variable of a Jinja template error"
+    match = re.search(r"no attribute '([^']+)'", str(exc))
+    if match:
+        return "missing variable '%s'" % match.group(1)
+    match = re.search(r"'([^']+)' is undefined", str(exc))
+    if match:
+        return "missing variable '%s'" % match.group(1)
+    return str(exc)
 
 
 def parse_event(line):
@@ -1119,7 +1141,7 @@ class Engine:
                     repo_parts(event)[0],
                     pr_number(event),
                     rule.name,
-                    exc,
+                    _missing_variable(exc),
                 )
                 continue
             if not rule.continue_after:

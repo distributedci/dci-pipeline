@@ -176,24 +176,26 @@ repos:
         command: check
 
   # A repository where the changed files select the jobs to run. Both rules
-  # are evaluated because of "continue: true", and the markdown files
-  # exclude the pull request.
+  # are evaluated because of "continue: true". The file conditions use one
+  # combined regular expression per rule: the legacy engine dispatched a
+  # pull request when at least one non-ignored file matched file_match, so
+  # a PR mixing matching code with a markdown file still dispatched. The
+  # (?!...\.md$) lookahead rejects the markdown files, and the rest of the
+  # pattern then matches the remaining files.
   "redhatci/ansible-collection-redhatci-ocp":
     voting: false
     rules:
       - name: preflight
         match:
           - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ roles/preflight'
-          - 'pull_request.files !~ \.md$'
+          - 'pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
         action: run
         command: check
         continue: true
       - name: certsuite
         match:
           - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ roles/k8s_best_practices_certsuite'
-          - 'pull_request.files !~ \.md$'
+          - 'pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
         action: run
         command: check
 

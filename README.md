@@ -1113,6 +1113,27 @@ one reserved `event_name` key injected from the `x-github-event` or
 no event name). The tool does not normalize or filter the events: a
 rule selects what it applies to with its conditions.
 
+When the payload carries no event name at all, a payload with both an
+`issue` and a `comment` object is handled as an `issue_comment` event:
+the comment rules and the auth inheritance keep working on a production
+stream whose payloads do not carry the event name.
+
+Two kinds of comment events deserve attention:
+
+- a PR review comment event (`pull_request_review_comment`) carries a
+  `comment` and a top level `pull_request` object but no `issue`
+  object, so it is not handled as an `issue_comment` event; a rule
+  matching on `comment.body` (a `recheck` rule, for example) also
+  selects it, but the auth inheritance does not apply. Gate such a
+  rule on `'event_name == issue_comment'` (or on the presence of
+  `issue.pull_request.url`) when it must only apply to comments on a
+  pull request;
+- a comment on a plain issue carries `issue` and `comment` objects and
+  no `issue.pull_request`, so it is handled as an `issue_comment`
+  event: a matched rule with an inherited `auth` can post an
+  `unauthorized` comment on the issue, where the legacy tool stayed
+  silent on it.
+
 The description and the changed files of the pull request are
 lazily enriched so that `event.pull_request.body` and
 `event.pull_request.files` are uniform across the event kinds: for an

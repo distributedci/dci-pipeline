@@ -317,6 +317,60 @@ def test_parse_event_injects_the_event_name():
     assert event["event_name"] == ""
 
 
+def test_parse_event_falls_back_to_issue_comment_without_event_name():
+    # the production stream carries payloads with no event name: a
+    # payload with both an issue and a comment object is an issue
+    # comment, so the legacy comment handling keeps working
+    payload = comment_payload()
+    del payload["x-github-event"]
+    event = make_event(payload)
+    assert event["event_name"] == "issue_comment"
+    # the fallback is structural and exact: an explicit event name
+    # still wins over the structure
+    payload["event"] = "push"
+    assert make_event(payload)["event_name"] == "push"
+    # a pull request event carries no issue and no comment object
+    payload = pr_payload()
+    del payload["x-github-event"]
+    assert make_event(payload)["event_name"] == ""
+    # a comment without an issue object is not an issue comment
+    payload = comment_payload()
+    del payload["x-github-event"]
+    del payload["issue"]
+    assert make_event(payload)["event_name"] == ""
+    # a review comment carries a comment and a pull request but no
+    # issue object: it is not handled as an issue comment
+    payload = review_comment_payload()
+    assert make_event(payload)["event_name"] == ""
+
+
+def test_nameless_comment_event_dispatches_with_the_synthetic_pr(tmp_path):
+    # a comment payload without any event name key still fetches the
+    # description of the pull request through the synthetic pull request
+    client = FakeClient(pr_body="TestLab: ocp-vanilla")
+    engine, client, runner, _ = build(tmp_path, SIMPLE_CONFIG, client=client)
+    payload = comment_payload()
+    del payload["x-github-event"]
+    engine.process(make_event(payload))
+    assert ("get_pr_body", PR_URL) in client.reads
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "TestLab: ocp-vanilla")]
+
+
+def test_nameless_comment_event_inherits_the_repository_auth(tmp_path):
+    # without the structural fallback, a nameless comment event from
+    # any sender would dispatch with no authorization check at all
+    engine, client, runner, auth = build(tmp_path, AUTH_CONFIG, auth=FakeAuth(False))
+    payload = comment_payload(sender="mallory")
+    del payload["x-github-event"]
+    results = engine.process(make_event(payload))
+    assert auth.requests != []
+    assert runner.calls == []
+    assert client.calls == [
+        ("comment", COMMENTS_URL, "mallory unauthorized to call dci-rerun")
+    ]
+    assert [item["action"] for item in results] == []
+
+
 def test_parse_event_does_not_gate_actions_or_event_kinds():
     # every event kind and every action now flows through: selecting the
     # events is the job of the match conditions of the rules
@@ -330,6 +384,17 @@ def test_parse_event_does_not_gate_actions_or_event_kinds():
     payload = review_payload()
     event = github_stream.parse_event(json.dumps(payload))
     assert event["event_name"] == "pull_request_review"
+
+
+def review_comment_payload(body="LGTM"):
+    "build a pull_request_review_comment payload, which carries no issue"
+    return {
+        "action": "created",
+        "comment": {"body": body},
+        "pull_request": pr_payload()["pull_request"],
+        "repository": repo_payload(),
+        "sender": {"login": "alice"},
+    }
 
 
 def review_payload(state="approved"):
@@ -1057,6 +1122,10 @@ repos:
 
 
 def test_conditions_on_the_changed_files(tmp_path):
+    # one combined regular expression per legacy file_match +
+    # ignore_files pair: the PR dispatches when at least one non
+    # markdown file matches, so a code and documentation mix still
+    # dispatches
     text = """
 commands:
   run: echo run
@@ -1066,12 +1135,17 @@ repos:
     rules:
       - name: roles
         match:
-          - 'pull_request.files =~ roles/preflight'
-          - 'pull_request.files !~ \\.md$'
+          - 'pull_request.files =~ ^(?!.*\\.md$).*roles/preflight'
         action: run
         command: run
 """
     client = FakeClient(files=["roles/preflight/tasks/main.yml"])
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(pr_payload()))
+    assert runner.calls == [("echo run", None)]
+
+    # a code and documentation mix still dispatches
+    client = FakeClient(files=["roles/preflight/tasks/main.yml", "README.md"])
     engine, client, runner, _ = build(tmp_path, text, client=client)
     engine.process(make_event(pr_payload()))
     assert runner.calls == [("echo run", None)]
@@ -1394,6 +1468,8 @@ repos:
     # with an error, and the next rule is evaluated
     assert runner.calls == [("echo other", None)]
     assert "rule broken skipped: cannot render a template" in caplog.text
+    # the message names the missing variable instead of the object
+    assert "missing variable" in caplog.text
     assert "broken" not in [item["rule"] for item in results]
     assert any(item.get("rc") == 0 for item in results)
 

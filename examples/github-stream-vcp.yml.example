@@ -132,16 +132,17 @@ repos:
       - name: preflight
         match:
           - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ roles/preflight'
-          - 'pull_request.files !~ \.md$'
+          # one combined regex per legacy file_match + ignore_files: the
+          # (?!...\.md$) lookahead rejects the markdown files before the
+          # rest of the pattern matches the remaining files.
+          - 'pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
         action: run
         command: preflight
         continue: true
       - name: certsuite
         match:
           - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ roles/k8s_best_practices_certsuite'
-          - 'pull_request.files !~ \.md$'
+          - 'pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
         action: run
         command: certsuite
 
