@@ -24,13 +24,15 @@ from dcipipeline import auto
 class TestAuto(unittest.TestCase):
     def test_parse_desctription(self):
         description = "TestFoo: bar"
-        self.assertEqual(auto.parse_description(description), {("Foo", ""): ["bar"]})
+        self.assertEqual(
+            auto.parse_description(description), {("Foo", "", ("bar",)): ["bar"]}
+        )
 
     def test_parse_description_specification(self):
         description = "TestFoo+installed=true: bar"
         self.assertEqual(
             auto.parse_description(description),
-            {("Foo", "installed=true"): ["bar"]},
+            {("Foo", "installed=true", ("bar",)): ["bar"]},
         )
 
     def test_parse_description_keeps_two_specifications_apart(self):
@@ -38,9 +40,29 @@ class TestAuto(unittest.TestCase):
         self.assertEqual(
             auto.parse_description(description),
             {
-                ("Foo", "installed=true"): ["bar"],
-                ("Foo", "installed=false"): ["baz"],
+                ("Foo", "installed=true", ("bar",)): ["bar"],
+                ("Foo", "installed=false", ("baz",)): ["baz"],
             },
+        )
+
+    def test_parse_description_keeps_two_argument_sets_apart(self):
+        # two hints for the same section with the same (empty) specification
+        # and different arguments launch two jobs, the second one used to
+        # silently overwrite the first one
+        description = "TestFoo: bar\nTestFoo: baz qux"
+        self.assertEqual(
+            auto.parse_description(description),
+            {
+                ("Foo", "", ("bar",)): ["bar"],
+                ("Foo", "", ("baz", "qux")): ["baz", "qux"],
+            },
+        )
+
+    def test_parse_description_deduplicates_an_identical_line(self):
+        description = "TestFoo: bar\nTestFoo: bar"
+        self.assertEqual(
+            auto.parse_description(description),
+            {("Foo", "", ("bar",)): ["bar"]},
         )
 
     def test_apply_spec(self):
@@ -144,6 +166,18 @@ class TestAuto(unittest.TestCase):
         self.assertEqual(
             [call.args[0][3] for call in check_call.call_args_list],
             ["pool+installed=true", "pool+installed=false"],
+        )
+
+    def test_main_launches_two_argument_sets_of_the_same_section(self):
+        rc, check_call, _ = self._run_main(
+            "[Lab]\ncmd = dci-pipeline-check @URL -p pool\n",
+            "TestLab: ocp-4.22-spoke-ztp-gitops\n" "TestLab: ocp-4.20-spoke-ztp-gitops",
+        )
+        self.assertEqual(rc, 0)
+        self.assertEqual(check_call.call_count, 2)
+        self.assertEqual(
+            [call.args[0][4] for call in check_call.call_args_list],
+            ["ocp-4.22-spoke-ztp-gitops", "ocp-4.20-spoke-ztp-gitops"],
         )
 
     def test_main_warns_when_the_command_has_no_pool(self):

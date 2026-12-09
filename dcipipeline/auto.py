@@ -81,17 +81,23 @@ def cleanup(args):
 def parse_description(description):
     """Extract lines like Test<name>: <dci-pipeline args>.
 
-    Return a mapping keyed by (name, spec) where spec is the empty string
-    when the hint carries no +<attr>=<value> specification. Two hints for
-    the same section with different specifications are kept apart so that
-    both of them launch a job.
+    Return a mapping keyed by (name, spec, args) where spec is the empty
+    string when the hint carries no +<attr>=<value> specification. Two
+    hints for the same section are kept apart when their specification or
+    their arguments differ, so that both of them launch a job; an exactly
+    duplicated line only launches one job.
     """
     ret = {}
     for line in description.splitlines():
         match = _TEST_PIPELINE_RE.match(line)
         if match:
-            key = (match.group("name"), cleanup(match.group("spec") or ""))
-            ret[key] = shlex.split(cleanup(match.group("args")))
+            args = shlex.split(cleanup(match.group("args")))
+            key = (
+                match.group("name"),
+                cleanup(match.group("spec") or ""),
+                tuple(args),
+            )
+            ret[key] = args
     return ret
 
 
@@ -145,7 +151,7 @@ def main(argv=sys.argv):
     config = load_config()
     pipelines = parse_description(args.infile.read())
     nb = 0
-    for (name, spec), pipeline_args in pipelines.items():
+    for (name, spec, _), pipeline_args in pipelines.items():
         if name in config and "cmd" in config[name]:
             cmd = (
                 shlex.split(config[name]["cmd"].replace("@URL", args.url))
