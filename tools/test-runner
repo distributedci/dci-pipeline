@@ -456,11 +456,49 @@ if [ -z "$SUFFIX" ]; then
         fi
     done
 
+    ANSIBLE_COLLECTIONS_PATH=
+    # For older ansible versions (2.9.x)
     ANSIBLE_COLLECTIONS_PATHS=
-    for d in $(find . -maxdepth 1 -name 'ansible-collection-*' -type d -exec basename {} \; 2>/dev/null); do
+
+    setup_local_collections() {
         mkdir -p collections
         LOCAL_COLLECTIONS=$PWD/collections
-        export ANSIBLE_COLLECTIONS_PATHS=$LOCAL_COLLECTIONS:/usr/share/ansible/collections
+        export ANSIBLE_COLLECTIONS_PATH=$LOCAL_COLLECTIONS:$HOME/.ansible/collections:/usr/share/ansible/collections
+        export ANSIBLE_COLLECTIONS_PATHS=$ANSIBLE_COLLECTIONS_PATH
+    }
+
+    run_ansible_galaxy() {
+        if type -p uv &>/dev/null; then
+            # Ignore ansible version mismatch since we use a stable version for galaxy install
+            # but ansible runner is still in 2.9 (https://github.com/distributedci/dci-pipeline/blob/main/requirements.txt.el8)
+            ANSIBLE_COLLECTIONS_ON_ANSIBLE_VERSION_MISMATCH=ignore \
+                uv tool run --python ${MIN_PY_VER} --from "ansible-core==${ANSIBLE_CORE_STABLE_VER}" \
+                ansible-galaxy "$@"
+        else
+            echo "WARNING: uv not available; fallback into host's ansible-galaxy" >&2
+            ANSIBLE_COLLECTIONS_ON_ANSIBLE_VERSION_MISMATCH=ignore \
+                ansible-galaxy "$@"
+        fi
+    }
+
+    install_galaxy_requirements() {
+        local dir="$1"
+        local reqfile
+        for reqfile in "${dir}"/requirements.y*ml; do
+            [ -r "${reqfile}" ] || continue
+
+            # Ignore non-galaxy requirements
+            grep -qE '^\s*collections\s*:' "${reqfile}" || continue
+
+            setup_local_collections
+            if ! run_ansible_galaxy collection install -r "${reqfile}" -p "${LOCAL_COLLECTIONS}"; then
+                error "Unable to install Galaxy requirements from ${reqfile}"
+            fi
+        done
+    }
+
+    for d in $(find . -maxdepth 1 -name 'ansible-collection-*' -type d -exec basename {} \; 2>/dev/null); do
+        setup_local_collections
         cd $d
         rm -f *.tar.gz
 
@@ -469,16 +507,17 @@ if [ -z "$SUFFIX" ]; then
         sed -i -r "s/^(version: .*)\.0$/\1.${z}/" galaxy.yml
 
         ansible-galaxy collection build
-        if type -p uv &>/dev/null; then
-            if ! uv tool run --python ${MIN_PY_VER} --from "ansible-core==${ANSIBLE_CORE_STABLE_VER}" \
-                ansible-galaxy collection install *.tar.gz -p "${LOCAL_COLLECTIONS}"; then
-                error "Unable to install collection dependencies with uv"
-            fi
-        else
-            echo "WARNING: uv not available; fallback into host's ansible-galaxy" >&2
-            ansible-galaxy collection install *.tar.gz -p ${LOCAL_COLLECTIONS}
+        if ! run_ansible_galaxy collection install *.tar.gz -p "${LOCAL_COLLECTIONS}"; then
+            error "Unable to install collection dependencies"
         fi
         cd -
+    done
+
+    # Install Ansible Galaxy requirements declared at top level of the tested repo
+    for repo in $(ls -d */ 2>/dev/null); do
+        repo=${repo%/}
+        [ -d "$repo/.git" ] || continue
+        install_galaxy_requirements "$repo"
     done
 fi
 
@@ -591,6 +630,22 @@ for pipeline in $ALL_PIPELINES; do
     # resolve relative inventories after @QUEUE/@RESOURCE replacement
     resolve_inventories "$pipeline"
 done
+
+# Install the Galaxy requirements of hooks in the config_dir
+# This allows to have a requirements.y[a]ml outside the hooks dir defined in the
+# dci_config_dirs of a pipeline, allowing to test them in isolation
+if [ -z "$SUFFIX" ]; then
+    for pipeline in ${ALL_PIPELINES}; do
+        for config_dir in $("${BASEDIR}/yaml2json" "$pipeline" 2>/dev/null |
+            jq -r '.. | objects | (.dci_config_dir, .dci_config_dirs) | values |
+                   if type == "array" then .[] else . end' 2>/dev/null |
+            sort -u); do
+            case "${config_dir}" in
+                "${PWD}"/*) install_galaxy_requirements "${config_dir}" ;;
+            esac
+        done
+    done
+fi
 
 cat ansible.cfg
 
