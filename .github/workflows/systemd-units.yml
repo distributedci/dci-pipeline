@@ -99,6 +99,7 @@ jobs:
             python36 \
             python3-setuptools \
             python3-PyYAML \
+            python3-jinja2 \
             python3-dataclasses
 
       - name: Import the modules and run the entry points

@@ -17,11 +17,12 @@
 #                   (default: dci-auto-launch --list-sections)
 #   repos           repositories handled by the tool (mapping)
 #
-# Template variables expanded from the event, in commands, comments,
-# pending descriptions and regular expressions:
-#   @url @repo @org @name @number @sender @action @base_ref @head_ref @sha
-#   @hints (the hint names returned by hint_command, joined with |)
-# @QUEUE and @RESOURCE are left untouched for dci-queue and
+# The commands, the comments, the pending descriptions, the standard
+# inputs and the match values are Jinja templates expanded with the
+# event: the event payload is available as the event variable (for
+# example {{ event.pull_request.html_url }}) and the test hint names as
+# the hints_pattern variable. The shquote filter quotes a value for the
+# shell. @QUEUE and @RESOURCE are left untouched for dci-queue and
 # dci-pipeline-check.
 #
 # Rule order: the repositories are matched in the order of this file
@@ -29,7 +30,11 @@
 # wins), then the rules of the repository are evaluated in order and the
 # first matching rule is applied, unless it sets "continue: true".
 #
-# Only the "created" action of an issue_comment event triggers anything:
+# Every event kind flows through the tool: a rule selects the events it
+# applies to with its match conditions, a list of
+# '<path> <op> <value>' strings evaluated against the fields of the
+# event payload. A path that does not exist never matches, not even with
+# != or !~. The comment rules must gate on 'action == created' so that
 # editing or deleting a comment never launches a job.
 
 # Default authorization: a sender must be a member of one of these
@@ -48,16 +53,16 @@ auth:
 # success.
 commands:
   # dci-auto-launch reads the description of the pull request from its
-  # stdin: every rule running it must set "stdin: pr_body", otherwise no
+  # stdin: every rule running it must set a stdin template, otherwise no
   # job is launched.
-  launch: dci-auto-launch @url
+  launch: dci-auto-launch {{ event.pull_request.html_url }}
   # dci-pipeline-check does not read stdin: a rule running it must not set
-  # "stdin: pr_body".
-  check: dci-pipeline-check @url -p my-pool
+  # a stdin template.
+  check: dci-pipeline-check {{ event.pull_request.html_url }} -p my-pool
   no-check: |
     send_pending_msg "waiting for a DCI job"
     send_success_msg "SUCCESS"
-    send_comment "from change @url: no check (not a code change)"
+    send_comment "from change {{ event.pull_request.html_url }}: no check (not a code change)"
 
 repos:
 
@@ -69,50 +74,55 @@ repos:
     auth:
       orgs: *dci_orgs
     commands:
-      check: dci-pipeline-check @url -p my-pool
+      check: dci-pipeline-check {{ event.pull_request.html_url }} -p my-pool
       no-check: |
         send_pending_msg "waiting for a DCI job"
         send_success_msg "SUCCESS"
-        send_comment "from change @url: no check (not a code change)"
+        send_comment "from change {{ event.pull_request.html_url }}: no check (not a code change)"
     rules:
 
       # "/dci-rerun" comment: launch the jobs described by the description
-      # of the pull request.
+      # of the pull request. The action condition keeps an edited or
+      # deleted comment from relaunching the job.
       - name: dci-rerun
-        match: '(?i)^\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: check
         pending_description: waiting for a DCI job
 
       # "recheck" or "retest" comment: launch the check again.
       - name: recheck
-        match: '(?i)^\s*re(check|test)\s*$'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
 
-      # A comment from somebody outside of the DCI organizations is
-      # refused with a single comment and nothing is launched.
+      # A comment from a bot is ignored.
       - name: ignore-bots
-        ignore_senders:
-          - dependabot
+        match: ['sender.login =~ ^dependabot$']
         action: ignore
 
       # New or updated pull request with a Test<hint>: string: the hints
       # are those returned by hint_command. The description is passed to
       # dci-auto-launch on its stdin, hence "command: launch".
       - name: hints
-        only_if: '^(opened|synchronize|reopened)$'
-        base_ref: '^(main|master)$'
-        match_pr_body: '^Test(@hints):'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.base.ref =~ ^(main|master)$'
+          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: pr_body
+        stdin: "{{ event.pull_request.body }}"
 
       # New or updated pull request asking for no check at all. This
       # command does not read stdin, so the rule does not set it.
       - name: no-check
-        only_if: '^(opened|synchronize|reopened)$'
-        match_pr_body: '(?i)^\s*Test-Hints?:\s*no-check'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.body =~ (?i)^\s*Test-Hints?:\s*no-check'
         action: run
         command: no-check
 
@@ -121,7 +131,9 @@ repos:
     <<: *voting_repo
     rules:
       - name: recheck
-        match: '(?i)^\s*re(check|test)\s*$'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
 
@@ -134,46 +146,56 @@ repos:
     auth:
       collaborator: true
     commands:
-      check: dci-pipeline-check @url -p certsuite-green
+      check: dci-pipeline-check {{ event.pull_request.html_url }} -p certsuite-green
     rules:
       - name: dci-rerun
-        match: '(?i)^\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: check
       - name: recheck
-        match: '(?i)^\s*re(check|test)\s*$'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
       # A merged pull request is checked again once it landed.
       - name: merged
-        only_if: '^closed$'
-        merged: true
+        match:
+          - 'action == closed'
+          - 'pull_request.merged == true'
         action: run
         command: check
       # Removing the dci-disable label triggers a check.
       - name: unlabeled
-        only_if: '^unlabeled$'
-        match_label: '^dci-disable$'
+        match:
+          - 'action == unlabeled'
+          - 'label.name =~ ^dci-disable$'
         action: run
         command: check
 
   # A repository where the changed files select the jobs to run. Both rules
-  # are evaluated because of "continue: true", and the markdown files are
-  # ignored.
+  # are evaluated because of "continue: true". The file conditions use one
+  # combined regular expression per rule: the legacy engine dispatched a
+  # pull request when at least one non-ignored file matched file_match, so
+  # a PR mixing matching code with a markdown file still dispatched. The
+  # (?!...\.md$) lookahead rejects the markdown files, and the rest of the
+  # pattern then matches the remaining files.
   "redhatci/ansible-collection-redhatci-ocp":
     voting: false
     rules:
       - name: preflight
-        only_if: '^(opened|synchronize|reopened)$'
-        file_match: 'roles/preflight'
-        ignore_files: '\.md$'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
         action: run
         command: check
         continue: true
       - name: certsuite
-        only_if: '^(opened|synchronize|reopened)$'
-        file_match: 'roles/k8s_best_practices_certsuite'
-        ignore_files: '\.md$'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
         action: run
         command: check
 
@@ -184,10 +206,12 @@ repos:
     auth:
       collaborator: true
     commands:
-      check: dci-pipeline-check @url -p preflight-green
+      check: dci-pipeline-check {{ event.pull_request.html_url }} -p preflight-green
     rules:
       - name: dci-rerun
-        match: '(?i)^\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*/dci-rerun'
         auth:
           orgs:
             - dci-labs
@@ -195,7 +219,9 @@ repos:
         action: run
         command: check
       - name: recheck
-        match: '(?i)^\s*re(check|test)\s*$'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
 

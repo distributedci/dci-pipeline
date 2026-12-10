@@ -9,6 +9,10 @@
 # description does not ask for anything. Nothing is launched for the
 # force pushes done by the bot, and every other repository of the
 # organizations is ignored.
+#
+# The comment.body condition of the legacy "match" selector applied to
+# the comment bodies only; none of the rules of this file relied on it
+# matching the description of a pull request event.
 
 auth:
   orgs:
@@ -16,38 +20,40 @@ auth:
     - distributedci
 
 commands:
-  launch: dci-auto-launch @url
-  baremetal: dci-pipeline-check @url -p baremetal grout-test
+  launch: dci-auto-launch {{ event.pull_request.html_url }}
+  baremetal: dci-pipeline-check {{ event.pull_request.html_url }} -p baremetal grout-test
 
 repos:
 
   "dci-labs/grout":
     voting: false
     commands:
-      launch: dci-auto-launch @url
-      baremetal: dci-pipeline-check @url -p baremetal grout-test
+      launch: dci-auto-launch {{ event.pull_request.html_url }}
+      baremetal: dci-pipeline-check {{ event.pull_request.html_url }} -p baremetal grout-test
     rules:
 
       # Trailer-only force pushes are not code changes.
       - name: grout-bot
-        only_if: '^synchronize$'
-        ignore_senders:
-          - grout-bot
+        match:
+          - 'action == synchronize'
+          - 'sender.login =~ ^grout-bot$'
         action: ignore
 
       # Use the Test<hint>: strings of the description when there are some.
       - name: hints
-        only_if: '^(opened|synchronize|reopened)$'
-        base_ref: '^(main|master)$'
-        match_pr_body: '^Test(@hints):'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.base.ref =~ ^(main|master)$'
+          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: pr_body
+        stdin: "{{ event.pull_request.body }}"
 
       # Default pipeline for the other pull requests.
       - name: default
-        only_if: '^(opened|synchronize|reopened)$'
-        base_ref: '^(main|master)$'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.base.ref =~ ^(main|master)$'
         action: run
         command: baremetal
 

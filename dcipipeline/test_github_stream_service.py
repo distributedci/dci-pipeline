@@ -42,7 +42,9 @@ repos:
     voting: false
     rules:
       - name: rerun
-        match: '^/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ ^/dci-rerun'
         action: run
         command: launch
 """

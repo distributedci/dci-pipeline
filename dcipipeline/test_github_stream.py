@@ -20,6 +20,7 @@ replaced by fakes so that the tests never touch the network nor run a
 command, except for the tests of the command runner itself.
 """
 
+import copy
 import json
 import logging
 import pathlib
@@ -34,6 +35,8 @@ PR_URL = "https://api.github.com/repos/dci-labs/grout/pulls/42"
 PR_HTML_URL = "https://github.com/dci-labs/grout/pull/42"
 COMMENTS_URL = f"{PR_URL}/comments"
 REPO = "dci-labs/grout"
+
+ROOT = pathlib.Path(github_stream.__file__).resolve().parent.parent
 
 
 #
@@ -139,10 +142,12 @@ def comment_payload(
     sender="alice",
     action="created",
     labels=(),
+    event_name="issue_comment",
 ):
     "build an issue_comment payload"
     return {
         "action": action,
+        "x-github-event": event_name,
         "comment": {"body": body},
         "issue": {
             "number": 42,
@@ -165,10 +170,12 @@ def pr_payload(
     merged=False,
     label=None,
     number=42,
+    event_name="pull_request",
 ):
     "build a pull_request payload"
     payload = {
         "action": action,
+        "x-github-event": event_name,
         "number": number,
         "pull_request": {
             "number": number,
@@ -189,34 +196,15 @@ def pr_payload(
     return payload
 
 
-def review_payload(state="approved"):
-    "build a pull_request_review payload"
+def issues_payload(action="opened", repo=REPO, sender="alice"):
+    "build an issues payload, which carries no pull request at all"
     return {
-        "action": "submitted",
-        "review": {"state": state, "body": "LGTM", "user": {"login": "alice"}},
-        "pull_request": pr_payload()["pull_request"],
-        "repository": repo_payload(),
-        "sender": {"login": "alice"},
+        "action": action,
+        "x-github-event": "issues",
+        "issue": {"number": 42, "comments_url": COMMENTS_URL, "labels": []},
+        "repository": repo_payload(repo),
+        "sender": {"login": sender},
     }
-
-
-def review_comment_payload(body="/dci-rerun"):
-    "build a pull_request_review_comment payload"
-    return {
-        "action": "created",
-        "comment": {"body": body, "pull_request_review_id": 1},
-        "pull_request": pr_payload()["pull_request"],
-        "repository": repo_payload(),
-        "sender": {"login": "alice"},
-    }
-
-
-def review_thread_payload(action="resolved"):
-    "build a raw pull_request_review_thread payload without an event name"
-    payload = pr_payload()
-    payload["action"] = action
-    payload["thread"] = {"id": 1, "line": 1, "comments": []}
-    return payload
 
 
 def make_event(payload):
@@ -243,7 +231,7 @@ def build(tmp_path, text, client=None, runner=None, auth=None, hints=()):
 
 SIMPLE_CONFIG = """
 commands:
-  launch: dci-auto-launch @url
+  launch: dci-auto-launch {{ event.pull_request.html_url }}
   no-check: |
     send_pending_msg "waiting for a DCI job"
     send_success_msg "SUCCESS"
@@ -253,10 +241,12 @@ repos:
     voting: true
     rules:
       - name: dci-rerun
-        match: '(?i)^\\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
-        stdin: pr_body
+        stdin: "{{ event.pull_request.body }}"
 """
 
 # a valid configuration whose only repository pattern never matches the
@@ -267,119 +257,156 @@ repos:
     voting: false
     rules:
       - name: unused
-        match: '^/unused'
+        match: ['comment.body =~ ^/unused']
         action: ignore
 """
 
 
 #
-# AC1: event parsing
+# AC1: event model
 #
 
 
 def test_parse_comment_event():
     event = make_event(comment_payload(body="recheck", sender="alice"))
-    assert event["kind"] == github_stream.KIND_COMMENT
-    assert event["repo"] == REPO
-    assert event["org"] == "dci-labs"
-    assert event["name"] == "grout"
-    assert event["number"] == 42
-    assert event["body"] == "recheck"
-    assert event["url"] == PR_HTML_URL
-    assert event["pulls_url"] == PR_URL
-    assert event["comments_url"] == COMMENTS_URL
-    assert event["sender"] == "alice"
+    assert event["event_name"] == "issue_comment"
     assert event["action"] == "created"
+    assert event["comment"]["body"] == "recheck"
+    assert event["repository"]["full_name"] == REPO
+    assert event["issue"]["number"] == 42
+    assert event["issue"]["pull_request"]["url"] == PR_URL
+    assert event["sender"]["login"] == "alice"
 
 
 def test_parse_pull_request_event():
     event = make_event(pr_payload(body="TestLab: ocp", action="synchronize"))
-    assert event["kind"] == github_stream.KIND_PULL_REQUEST
-    assert event["repo"] == REPO
+    assert event["event_name"] == "pull_request"
     assert event["action"] == "synchronize"
-    assert event["body"] == "TestLab: ocp"
-    assert event["base_ref"] == "main"
-    assert event["head_ref"] == "feature"
-    assert event["sha"] == "deadbeef"
-    assert event["labels"] == ()
+    assert event["pull_request"]["body"] == "TestLab: ocp"
+    assert event["pull_request"]["base"]["ref"] == "main"
+    assert event["pull_request"]["head"]["sha"] == "deadbeef"
+    assert event["repository"]["full_name"] == REPO
 
 
 def test_parse_event_skips_malformed_lines():
     assert github_stream.parse_event("not json") is None
     assert github_stream.parse_event("[1, 2, 3]") is None
     assert github_stream.parse_event("") is None
-    assert github_stream.parse_event("{}") is None
-    assert github_stream.parse_event(json.dumps({"action": "created"})) is None
-    # a comment on an issue that is not a pull request
-    payload = comment_payload()
-    del payload["issue"]["pull_request"]
-    assert github_stream.parse_event(json.dumps(payload)) is None
-    # a pull request event without an API URL
-    payload = pr_payload()
-    del payload["pull_request"]["url"]
-    assert github_stream.parse_event(json.dumps(payload)) is None
+    # an empty object still flows through, with an empty event name
+    assert github_stream.parse_event("{}") == {"event_name": ""}
 
 
 def test_parse_event_accepts_bytes():
     event = github_stream.parse_event(json.dumps(comment_payload()).encode())
-    assert event["body"] == "/dci-rerun"
+    assert event["comment"]["body"] == "/dci-rerun"
 
 
-def test_parse_event_skips_edited_and_deleted_comments():
-    for action in ("edited", "deleted"):
-        payload = comment_payload(body="/dci-rerun", action=action)
-        assert github_stream.parse_event(json.dumps(payload)) is None
-
-
-def test_parse_event_skips_reviews_and_review_comments():
-    # a review carries a pull_request but must not be taken for a pull
-    # request event
-    assert github_stream.parse_event(json.dumps(review_payload())) is None
-    assert (
-        github_stream.parse_event(json.dumps(review_payload(state="changes_requested")))
-        is None
-    )
-    # a review comment carries a comment and a pull_request but no issue
-    assert github_stream.parse_event(json.dumps(review_comment_payload())) is None
-    # a pull_request event without base/head is not a pull request event
-    payload = pr_payload()
-    del payload["pull_request"]["base"]
-    del payload["pull_request"]["head"]
-    assert github_stream.parse_event(json.dumps(payload)) is None
-
-
-def test_parse_event_skips_a_raw_pull_request_review_thread():
-    # a raw review thread payload (no event name key) carries a thread, an
-    # action and a full pull_request but must not be taken for a pull
-    # request event
-    payload = review_thread_payload(action="resolved")
-    assert "X-GitHub-Event" not in payload
-    assert github_stream.parse_event(json.dumps(payload)) is None
-    payload = review_thread_payload(action="unresolved")
-    assert github_stream.parse_event(json.dumps(payload)) is None
-    # a raw pull_request body, which carries a top-level number, still
-    # normalizes
-    event = make_event(pr_payload())
-    assert event["kind"] == github_stream.KIND_PULL_REQUEST
-
-
-def test_parse_event_uses_the_event_name_when_present():
-    # the event name of the X-GitHub-Event header, forwarded in the payload,
-    # wins over the shape of the payload
-    payload = review_payload()
-    payload["X-GitHub-Event"] = "pull_request_review"
-    assert github_stream.parse_event(json.dumps(payload)) is None
-    payload = review_comment_payload()
-    payload["x-github-event"] = "pull_request_review_comment"
-    assert github_stream.parse_event(json.dumps(payload)) is None
+def test_parse_event_injects_the_event_name():
     payload = comment_payload()
-    payload["event"] = "issue_comment"
+    payload["X-GitHub-Event"] = "issue_comment"
     event = github_stream.parse_event(json.dumps(payload))
-    assert event["kind"] == github_stream.KIND_COMMENT
+    assert event["event_name"] == "issue_comment"
+    assert event["X-GitHub-Event"] == "issue_comment"
+    payload = comment_payload()
+    payload["event"] = "Issue_Comment"
+    event = github_stream.parse_event(json.dumps(payload))
+    assert event["event_name"] == "issue_comment"
     payload = pr_payload()
-    payload["X-GitHub-Event"] = "pull_request"
+    del payload["x-github-event"]
     event = github_stream.parse_event(json.dumps(payload))
-    assert event["kind"] == github_stream.KIND_PULL_REQUEST
+    assert event["event_name"] == ""
+
+
+def test_parse_event_falls_back_to_issue_comment_without_event_name():
+    # the production stream carries payloads with no event name: a
+    # payload with both an issue and a comment object is an issue
+    # comment, so the legacy comment handling keeps working
+    payload = comment_payload()
+    del payload["x-github-event"]
+    event = make_event(payload)
+    assert event["event_name"] == "issue_comment"
+    # the fallback is structural and exact: an explicit event name
+    # still wins over the structure
+    payload["event"] = "push"
+    assert make_event(payload)["event_name"] == "push"
+    # a pull request event carries no issue and no comment object
+    payload = pr_payload()
+    del payload["x-github-event"]
+    assert make_event(payload)["event_name"] == ""
+    # a comment without an issue object is not an issue comment
+    payload = comment_payload()
+    del payload["x-github-event"]
+    del payload["issue"]
+    assert make_event(payload)["event_name"] == ""
+    # a review comment carries a comment and a pull request but no
+    # issue object: it is not handled as an issue comment
+    payload = review_comment_payload()
+    assert make_event(payload)["event_name"] == ""
+
+
+def test_nameless_comment_event_dispatches_with_the_synthetic_pr(tmp_path):
+    # a comment payload without any event name key still fetches the
+    # description of the pull request through the synthetic pull request
+    client = FakeClient(pr_body="TestLab: ocp-vanilla")
+    engine, client, runner, _ = build(tmp_path, SIMPLE_CONFIG, client=client)
+    payload = comment_payload()
+    del payload["x-github-event"]
+    engine.process(make_event(payload))
+    assert ("get_pr_body", PR_URL) in client.reads
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "TestLab: ocp-vanilla")]
+
+
+def test_nameless_comment_event_inherits_the_repository_auth(tmp_path):
+    # without the structural fallback, a nameless comment event from
+    # any sender would dispatch with no authorization check at all
+    engine, client, runner, auth = build(tmp_path, AUTH_CONFIG, auth=FakeAuth(False))
+    payload = comment_payload(sender="mallory")
+    del payload["x-github-event"]
+    results = engine.process(make_event(payload))
+    assert auth.requests != []
+    assert runner.calls == []
+    assert client.calls == [
+        ("comment", COMMENTS_URL, "mallory unauthorized to call dci-rerun")
+    ]
+    assert [item["action"] for item in results] == []
+
+
+def test_parse_event_does_not_gate_actions_or_event_kinds():
+    # every event kind and every action now flows through: selecting the
+    # events is the job of the match conditions of the rules
+    event = make_event(comment_payload(body="/dci-rerun", action="edited"))
+    assert event["action"] == "edited"
+    event = make_event(comment_payload(body="/dci-rerun", action="deleted"))
+    assert event["action"] == "deleted"
+    payload = {"x-github-event": "push", "repository": repo_payload()}
+    event = github_stream.parse_event(json.dumps(payload))
+    assert event["event_name"] == "push"
+    payload = review_payload()
+    event = github_stream.parse_event(json.dumps(payload))
+    assert event["event_name"] == "pull_request_review"
+
+
+def review_comment_payload(body="LGTM"):
+    "build a pull_request_review_comment payload, which carries no issue"
+    return {
+        "action": "created",
+        "comment": {"body": body},
+        "pull_request": pr_payload()["pull_request"],
+        "repository": repo_payload(),
+        "sender": {"login": "alice"},
+    }
+
+
+def review_payload(state="approved"):
+    "build a pull_request_review payload"
+    return {
+        "action": "submitted",
+        "x-github-event": "pull_request_review",
+        "review": {"state": state, "body": "LGTM", "user": {"login": "alice"}},
+        "pull_request": pr_payload()["pull_request"],
+        "repository": repo_payload(),
+        "sender": {"login": "alice"},
+    }
 
 
 def test_edited_comment_does_not_dispatch_a_job(tmp_path):
@@ -397,7 +424,7 @@ def test_edited_comment_does_not_dispatch_a_job(tmp_path):
 
 
 #
-# AC3: strict configuration
+# AC2: strict configuration
 #
 
 
@@ -454,20 +481,92 @@ repos:
     assert "unknown command 'missing'" in str(excinfo.value)
 
 
-def test_config_rejects_bad_regex(tmp_path):
+def test_config_rejects_a_match_string_without_operator(tmp_path):
     text = """
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: recheck
-        match: '([a-z'
+        match: ['comment.body recheck']
+        action: ignore
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    message = str(excinfo.value)
+    assert "missing operator" in message
+    assert "comment.body recheck" in message
+
+
+def test_config_rejects_a_bad_regular_expression(tmp_path):
+    text = """
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: recheck
+        match: ['comment.body =~ ([a-z']
         action: ignore
 """
     path = write_config(tmp_path, text)
     with pytest.raises(github_stream.ConfigError) as excinfo:
         github_stream.load_config(str(path))
     assert "invalid regular expression" in str(excinfo.value)
+
+
+def test_config_rejects_a_jinja_syntax_error(tmp_path):
+    text = """
+commands:
+  launch: 'echo {{ event.name'
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: recheck
+        action: run
+        command: launch
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    assert "invalid command" in str(excinfo.value)
+
+
+def test_config_rejects_an_unknown_template_variable(tmp_path):
+    text = """
+commands:
+  launch: 'echo {{ stuff }}'
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: recheck
+        action: run
+        command: launch
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    message = str(excinfo.value)
+    assert "unknown template variable" in message
+    assert "stuff" in message
+
+
+def test_config_rejects_an_unknown_template_variable_in_a_match(tmp_path):
+    text = """
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: recheck
+        match: ['comment.body =~ {{ pattern }}']
+        action: ignore
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    assert "unknown template variable" in str(excinfo.value)
 
 
 def test_config_rejects_unknown_action(tmp_path):
@@ -511,7 +610,7 @@ def test_config_accepts_at_tokens_that_are_not_templates(tmp_path):
     text = """
 commands:
   digest: podman pull quay.io/x/y@sha256:abc123
-  email: git -c user.email=ci@redhat.com commit -m @url
+  email: git -c user.email=ci@redhat.com commit -m done
 repos:
   "dci-labs/grout":
     voting: false
@@ -525,34 +624,34 @@ repos:
 """
     config = github_stream.load_config(str(write_config(tmp_path, text)))
     commands = config.repos[0].commands
-    assert commands["digest"] == "podman pull quay.io/x/y@sha256:abc123"
-    assert commands["email"].startswith("git -c user.email=ci@redhat.com")
-
-
-def test_render_only_expands_the_known_variables():
-    event = {"url": "u", "sha": "deadbeef", "org": "dci-labs"}
-    rendered = github_stream.render(
-        "pull quay.io/x/y@sha256:abc && echo @sha @org @nope ci@redhat.com", event
-    )
-    assert rendered == (
-        "pull quay.io/x/y@sha256:abc && echo deadbeef dci-labs @nope ci@redhat.com"
+    assert commands["digest"].render() == "podman pull quay.io/x/y@sha256:abc123"
+    assert (
+        commands["email"].render() == "git -c user.email=ci@redhat.com commit -m done"
     )
 
 
 def test_config_accepts_pass_through_variables(tmp_path):
     text = """
 commands:
-  launch: dci-queue schedule mypool -- env TOKEN=@RESOURCE dci-pipeline-check @url -p @QUEUE
+  launch: dci-queue schedule mypool -- env TOKEN=@RESOURCE dci-pipeline-check {{ event.pull_request.html_url }} -p @QUEUE
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: recheck
+        match: ['action == created']
         action: run
         command: launch
 """
-    config = github_stream.load_config(str(write_config(tmp_path, text)))
-    assert config.repos[0].commands["launch"].startswith("dci-queue schedule")
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(comment_payload()))
+    assert runner.calls == [
+        (
+            "dci-queue schedule mypool -- env TOKEN=@RESOURCE "
+            f"dci-pipeline-check {PR_HTML_URL} -p @QUEUE",
+            None,
+        )
+    ]
 
 
 def test_config_rejects_voting_without_effect(tmp_path):
@@ -655,7 +754,40 @@ def test_explicit_config_wins_over_the_env_var(tmp_path, monkeypatch):
         )
         == 0
     )
-    assert loaded == [str(explicit)]
+    # one validation before the stream, one reload per event
+    assert loaded == [str(explicit), str(explicit)]
+
+
+def test_main_validates_the_configuration_before_reading_the_stream(
+    tmp_path, capsys, caplog
+):
+    caplog.set_level(logging.DEBUG, logger=github_stream.LOG.name)
+    text = """
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: broken
+        match: ['comment.body =~ ^/dci-rerun']
+        action: ignore
+      - name: invalid
+        match: ['comment.body recheck']
+        action: ignore
+"""
+    path = write_config(tmp_path, text)
+    stream = tmp_path / "events.jsonl"
+    stream.write_text(json.dumps(comment_payload()) + "\n", encoding="utf-8")
+    assert (
+        github_stream.main(
+            ["dci-github-stream", "--config", str(path), "--dry-run", str(stream)]
+        )
+        == github_stream.EXIT_CONFIG
+    )
+    err = capsys.readouterr().err
+    assert str(path) in err
+    assert "missing operator" in err
+    # the stream was never read: no line was received
+    assert "received stream line" not in caplog.text
 
 
 #
@@ -672,11 +804,11 @@ repos:
     voting: false
     rules:
       - name: first
-        match: recheck
+        match: ['comment.body =~ recheck']
         action: run
         command: first
       - name: second
-        match: recheck
+        match: ['comment.body =~ recheck']
         action: run
         command: second
 """
@@ -690,12 +822,12 @@ repos:
     voting: false
     rules:
       - name: first
-        match: recheck
+        match: ['comment.body =~ recheck']
         action: run
         command: first
         continue: true
       - name: second
-        match: recheck
+        match: ['comment.body =~ recheck']
         action: run
         command: second
 """
@@ -767,15 +899,11 @@ repos:
         command: launch
 """
     engine, client, runner, _ = build(tmp_path, text)
-    assert engine.process(make_event(parallel_payload(labels=("dci-disable",)))) == []
+    payload = pr_payload(body="recheck", labels=("dci-disable",))
+    assert engine.process(make_event(payload)) == []
     assert runner.calls == []
-    engine.process(make_event(parallel_payload(labels=("other",))))
+    engine.process(make_event(pr_payload(body="recheck", labels=("other",))))
     assert runner.calls == [("echo launch", None)]
-
-
-def parallel_payload(labels=()):
-    "return a pull request payload with labels"
-    return pr_payload(body="recheck", labels=labels)
 
 
 def test_unconfigured_repository_is_ignored(tmp_path):
@@ -830,16 +958,17 @@ def test_reference_example_reaches_the_second_repository():
     path = ROOT / "examples" / "github-stream.yml.example"
     config = github_stream.load_config(str(path))
     engine = github_stream.Engine(config, FakeClient(), FakeRunner(), FakeAuth())
+
+    def find(full_name):
+        return engine.find_repo({"repository": {"full_name": full_name}})
+
     # "dci-labs/example" must not capture "dci-labs/example-bis"
-    assert engine.find_repo({"repo": "dci-labs/example"}).pattern == "dci-labs/example"
-    assert (
-        engine.find_repo({"repo": "dci-labs/example-bis"}).pattern
-        == "dci-labs/example-bis"
-    )
+    assert find("dci-labs/example").pattern == "dci-labs/example"
+    assert find("dci-labs/example-bis").pattern == "dci-labs/example-bis"
 
 
 #
-# AC6: selectors
+# AC6: match conditions
 #
 
 
@@ -851,25 +980,27 @@ repos:
     voting: false
     rules:
       - name: match
-        match: '^\\s*recheck\\s*$'
+        match:
+          - 'action == created'
+          - 'comment.body =~ ^\\s*recheck\\s*$'
         action: run
         command: run
 """
 
 
-def test_selector_match(tmp_path):
+def test_condition_on_the_comment_body(tmp_path):
     engine, _, runner, _ = build(tmp_path, SELECTOR_CONFIG)
     engine.process(make_event(comment_payload(body="recheck")))
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_match_is_case_insensitive_and_multiline(tmp_path):
+def test_condition_regex_is_case_insensitive_and_multiline(tmp_path):
     engine, _, runner, _ = build(tmp_path, SELECTOR_CONFIG)
     engine.process(make_event(comment_payload(body="thanks\n  ReCheck\nplease")))
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_only_if(tmp_path):
+def test_condition_on_the_action(tmp_path):
     text = """
 commands:
   run: echo run
@@ -878,7 +1009,7 @@ repos:
     voting: false
     rules:
       - name: opened
-        only_if: '^opened$'
+        match: ['action =~ ^(opened|reopened)$']
         action: run
         command: run
 """
@@ -889,7 +1020,7 @@ repos:
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_base_ref(tmp_path):
+def test_condition_on_the_base_ref(tmp_path):
     text = """
 commands:
   run: echo run
@@ -898,7 +1029,7 @@ repos:
     voting: false
     rules:
       - name: main
-        base_ref: '^(main|master)$'
+        match: ['pull_request.base.ref =~ ^(main|master)$']
         action: run
         command: run
 """
@@ -909,7 +1040,7 @@ repos:
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_ignore_senders(tmp_path):
+def test_condition_on_the_sender(tmp_path):
     text = """
 commands:
   run: echo run
@@ -918,7 +1049,7 @@ repos:
     voting: false
     rules:
       - name: bot
-        ignore_senders: [Grout-Bot]
+        match: ['sender.login !~ ^grout-bot$']
         action: run
         command: run
       - name: other
@@ -926,11 +1057,11 @@ repos:
         command: run
 """
     engine, _, runner, _ = build(tmp_path, text)
-    engine.process(make_event(pr_payload(sender="grout-bot")))
+    engine.process(make_event(pr_payload(sender="Grout-Bot")))
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_match_pr_body(tmp_path):
+def test_condition_on_the_pr_body(tmp_path):
     text = """
 commands:
   run: echo run
@@ -939,7 +1070,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match_pr_body: '^Test(Lab|Workload):'
+        match: ['pull_request.body =~ ^Test(Lab|Workload):']
         action: run
         command: run
 """
@@ -950,7 +1081,7 @@ repos:
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_match_pr_body_fetches_the_description_of_a_comment(tmp_path):
+def test_condition_on_the_pr_body_fetches_the_description_of_a_comment(tmp_path):
     text = """
 commands:
   run: echo run
@@ -959,7 +1090,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match_pr_body: '^TestLab:'
+        match: ['pull_request.body =~ ^TestLab:']
         action: run
         command: run
 """
@@ -970,7 +1101,7 @@ repos:
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_no_match_pr_body(tmp_path):
+def test_negated_condition_on_the_pr_body(tmp_path):
     text = """
 commands:
   run: echo run
@@ -979,7 +1110,7 @@ repos:
     voting: false
     rules:
       - name: launch
-        no_match_pr_body: '(?i)^Test-Hints?:\\s*no-check'
+        match: ['pull_request.body !~ (?i)^Test-Hints?:\\s*no-check']
         action: run
         command: run
 """
@@ -990,7 +1121,11 @@ repos:
     assert runner.calls == [("echo run", None)]
 
 
-def test_selector_file_match_and_ignore_files(tmp_path):
+def test_conditions_on_the_changed_files(tmp_path):
+    # one combined regular expression per legacy file_match +
+    # ignore_files pair: the PR dispatches when at least one non
+    # markdown file matches, so a code and documentation mix still
+    # dispatches
     text = """
 commands:
   run: echo run
@@ -999,12 +1134,18 @@ repos:
     voting: false
     rules:
       - name: roles
-        file_match: 'roles/preflight'
-        ignore_files: '\\.md$'
+        match:
+          - 'pull_request.files =~ ^(?!.*\\.md$).*roles/preflight'
         action: run
         command: run
 """
     client = FakeClient(files=["roles/preflight/tasks/main.yml"])
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(pr_payload()))
+    assert runner.calls == [("echo run", None)]
+
+    # a code and documentation mix still dispatches
+    client = FakeClient(files=["roles/preflight/tasks/main.yml", "README.md"])
     engine, client, runner, _ = build(tmp_path, text, client=client)
     engine.process(make_event(pr_payload()))
     assert runner.calls == [("echo run", None)]
@@ -1015,7 +1156,54 @@ repos:
     assert runner.calls == []
 
 
-def test_selector_match_label_and_merged(tmp_path):
+def test_list_conditions_match_any_element(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: files
+        match: ['pull_request.files =~ roles/']
+        action: run
+        command: run
+"""
+    engine, client, runner, _ = build(tmp_path, text, client=FakeClient())
+    # == and =~ are true when ANY element of the list satisfies them
+    engine.process(make_event(pr_payload()))
+    assert runner.calls == []
+    client = FakeClient(files=["docs/README", "roles/preflight/main.yml"])
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(pr_payload()))
+    assert runner.calls == [("echo run", None)]
+
+
+def test_negated_list_conditions_need_no_element(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: files
+        match: ['pull_request.files !~ \\.md$']
+        action: run
+        command: run
+"""
+    client = FakeClient(files=["roles/preflight/main.yml"])
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(pr_payload()))
+    assert runner.calls == [("echo run", None)]
+    # != and !~ are false as soon as ONE element satisfies the operator
+    client = FakeClient(files=["roles/preflight/main.yml", "README.md"])
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(pr_payload()))
+    assert runner.calls == []
+
+
+def test_condition_on_a_boolean_uses_the_json_form(tmp_path):
     text = """
 commands:
   run: echo run
@@ -1024,13 +1212,9 @@ repos:
     voting: false
     rules:
       - name: merged
-        only_if: '^closed$'
-        merged: true
-        action: run
-        command: run
-      - name: unlabeled
-        only_if: '^unlabeled$'
-        match_label: '^dci-disable$'
+        match:
+          - 'action == closed'
+          - 'pull_request.merged == true'
         action: run
         command: run
 """
@@ -1038,11 +1222,294 @@ repos:
     engine.process(make_event(pr_payload(action="closed", merged=False)))
     assert runner.calls == []
     engine.process(make_event(pr_payload(action="closed", merged=True)))
-    assert len(runner.calls) == 1
+    assert runner.calls == [("echo run", None)]
+
+
+def test_condition_on_a_number_uses_the_json_form(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: number
+        match: ['pull_request.number == 42']
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(pr_payload(number=43)))
+    assert runner.calls == []
+    engine.process(make_event(pr_payload(number=42)))
+    assert runner.calls == [("echo run", None)]
+
+
+def test_condition_on_null_uses_the_json_form(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: merged
+        match: ['pull_request.merged == null']
+        action: run
+        command: run
+"""
+    payload = pr_payload()
+    payload["pull_request"]["merged"] = None
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(payload))
+    assert runner.calls == [("echo run", None)]
+
+
+def test_condition_on_a_label(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: unlabeled
+        match:
+          - 'action == unlabeled'
+          - 'label.name =~ ^dci-disable$'
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
     engine.process(make_event(pr_payload(action="unlabeled", label="dci-disable")))
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
     engine.process(make_event(pr_payload(action="unlabeled", label="other")))
-    assert len(runner.calls) == 2
+    assert len(runner.calls) == 1
+
+
+def test_match_values_can_be_quoted(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: quoted
+        match:
+          - "action == 'created'"
+          - 'comment.body == "/dci-rerun"'
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(comment_payload(body="/dci-rerun")))
+    assert runner.calls == [("echo run", None)]
+    engine.process(make_event(comment_payload(body="/dci-rerun ")))
+    assert len(runner.calls) == 1
+
+
+def test_a_single_match_string_is_accepted(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: created
+        match: 'action == created'
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(comment_payload()))
+    assert runner.calls == [("echo run", None)]
+
+
+#
+# AC4: a missing path never matches
+#
+
+
+def test_a_missing_path_never_matches(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: body
+        match: ['pull_request.body =~ ^Test']
+        action: run
+        command: run
+"""
+    engine, client, runner, _ = build(tmp_path, text)
+    # an issues event carries no pull request at all
+    assert engine.process(make_event(issues_payload())) == []
+    assert runner.calls == []
+    # a comment on an issue that is not a pull request neither
+    payload = comment_payload()
+    del payload["issue"]["pull_request"]
+    assert engine.process(make_event(payload)) == []
+    assert runner.calls == []
+
+
+def test_a_missing_path_never_matches_even_when_negated(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: body
+        match:
+          - 'pull_request.body !~ no-check'
+          - 'sender.login != mallory'
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    # no pull request: the negated condition does not match either
+    assert engine.process(make_event(issues_payload())) == []
+    # no sender login at all: same thing
+    payload = comment_payload()
+    payload["sender"] = {}
+    assert engine.process(make_event(payload)) == []
+
+
+#
+# AC3: Jinja expansion
+#
+
+
+def test_commands_are_rendered_with_the_event(tmp_path):
+    text = """
+commands:
+  run: echo {{ event.repository.full_name }}#{{ event.pull_request.number }} by {{ event.sender.login }}
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: created
+        match: ['action == created']
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(comment_payload()))
+    assert runner.calls == [("echo dci-labs/grout#42 by alice", None)]
+
+
+def test_the_shquote_filter_quotes_shell_metacharacters(tmp_path):
+    text = """
+commands:
+  run: dci-pipeline-check -b {{ event.pull_request.head.ref | shquote }}
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['action == opened']
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    payload = pr_payload(action="opened")
+    payload["pull_request"]["head"]["ref"] = "feature$dangerous"
+    engine.process(make_event(payload))
+    assert runner.calls == [("dci-pipeline-check -b 'feature$dangerous'", None)]
+
+
+def test_a_null_field_renders_as_an_empty_string(tmp_path):
+    text = """
+commands:
+  run: echo [{{ event.pull_request.body }}]
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['action == opened']
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    payload = pr_payload(action="opened")
+    payload["pull_request"]["body"] = None
+    engine.process(make_event(payload))
+    assert runner.calls == [("echo []", None)]
+
+
+def test_a_rule_referencing_a_missing_field_is_skipped(tmp_path, caplog):
+    caplog.set_level(logging.ERROR, logger=github_stream.LOG.name)
+    text = """
+commands:
+  run: echo {{ event.pull_request.title }}
+  other: echo other
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: broken
+        match: ['action == created']
+        action: run
+        command: run
+      - name: fallback
+        match: ['action == created']
+        action: run
+        command: other
+"""
+    engine, client, runner, _ = build(tmp_path, text)
+    results = engine.process(make_event(comment_payload()))
+    # the rule referencing a field the event does not carry is skipped,
+    # with an error, and the next rule is evaluated
+    assert runner.calls == [("echo other", None)]
+    assert "rule broken skipped: cannot render a template" in caplog.text
+    # the message names the missing variable instead of the object
+    assert "missing variable" in caplog.text
+    assert "broken" not in [item["rule"] for item in results]
+    assert any(item.get("rc") == 0 for item in results)
+
+
+def test_a_comment_rule_referencing_a_missing_field_is_skipped(tmp_path, caplog):
+    caplog.set_level(logging.ERROR, logger=github_stream.LOG.name)
+    text = """
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: broken
+        match: ['action == created']
+        action: comment
+        comment: "see {{ event.review.state }}"
+"""
+    engine, client, _, _ = build(tmp_path, text)
+    assert engine.process(make_event(comment_payload())) == []
+    assert client.calls == []
+    assert "rule broken skipped" in caplog.text
+
+
+def test_an_invalid_rendered_regular_expression_never_matches(tmp_path, caplog):
+    caplog.set_level(logging.ERROR, logger=github_stream.LOG.name)
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: broken
+        match: ['comment.body =~ {{ event.action }}([']
+        action: run
+        command: run
+"""
+    engine, _, runner, _ = build(tmp_path, text)
+    engine.process(make_event(comment_payload()))
+    assert runner.calls == []
+    assert "invalid regular expression" in caplog.text
 
 
 #
@@ -1060,7 +1527,9 @@ repos:
     voting: false
     rules:
       - name: dci-rerun
-        match: '(?i)^\\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
 """
@@ -1104,7 +1573,7 @@ repos:
     voting: false
     rules:
       - name: opened
-        only_if: '^opened$'
+        match: ['action == opened']
         action: run
         command: launch
 """
@@ -1126,7 +1595,7 @@ repos:
       orgs: [dci-labs]
     rules:
       - name: opened
-        only_if: '^opened$'
+        match: ['action == opened']
         action: run
         command: launch
 """
@@ -1144,7 +1613,7 @@ repos:
     voting: false
     rules:
       - name: opened
-        only_if: '^opened$'
+        match: ['action == opened']
         auth:
           orgs: [dci-labs]
         action: run
@@ -1183,13 +1652,13 @@ repos:
     voting: false
     rules:
       - name: opened
-        only_if: '^opened$'
+        match: ['action == opened']
         auth:
           orgs: [dci-labs]
         action: run
         command: launch
       - name: catch-all
-        only_if: '^opened$'
+        match: ['action == opened']
         action: run
         command: launch
 """
@@ -1210,7 +1679,7 @@ repos:
       collaborator: true
     rules:
       - name: dci-rerun
-        match: '/dci-rerun'
+        match: ['comment.body =~ /dci-rerun']
         auth:
           orgs: [dci-labs, redhatci]
         action: run
@@ -1317,8 +1786,9 @@ def test_no_pending_when_the_command_reported_a_success(tmp_path):
 
 def test_pending_description_can_be_configured(tmp_path):
     text = SIMPLE_CONFIG.replace(
-        "        stdin: pr_body",
-        "        stdin: pr_body\n        pending_description: queued for the lab",
+        '        stdin: "{{ event.pull_request.body }}"',
+        '        stdin: "{{ event.pull_request.body }}"\n'
+        "        pending_description: queued for the lab",
     )
     engine, client, _, _ = build(tmp_path, text)
     engine.process(make_event(comment_payload(body="/dci-rerun")))
@@ -1327,8 +1797,9 @@ def test_pending_description_can_be_configured(tmp_path):
 
 def test_pending_description_is_expanded(tmp_path):
     text = SIMPLE_CONFIG.replace(
-        "        stdin: pr_body",
-        "        stdin: pr_body\n        pending_description: waiting for @org",
+        '        stdin: "{{ event.pull_request.body }}"',
+        '        stdin: "{{ event.pull_request.body }}"\n'
+        "        pending_description: waiting for {{ event.repository.owner.login }}",
     )
     engine, client, _, _ = build(tmp_path, text)
     engine.process(make_event(comment_payload(body="/dci-rerun")))
@@ -1386,8 +1857,9 @@ def test_unknown_action_from_a_command_is_ignored(tmp_path):
 
 def test_comment_of_a_run_rule_is_posted_before_the_status(tmp_path):
     text = SIMPLE_CONFIG.replace(
-        "        stdin: pr_body",
-        "        stdin: pr_body\n        comment: launching the check",
+        '        stdin: "{{ event.pull_request.body }}"',
+        '        stdin: "{{ event.pull_request.body }}"\n'
+        '        comment: "launching the check"',
     )
     engine, client, _, _ = build(tmp_path, text)
     engine.process(make_event(comment_payload(body="/dci-rerun")))
@@ -1401,9 +1873,11 @@ repos:
     voting: false
     rules:
       - name: help
-        match: '(?i)^/dci-help'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^/dci-help'
         action: comment
-        comment: "see @url for the details"
+        comment: "see {{ event.pull_request.html_url }} for the details"
 """
     engine, client, _, _ = build(tmp_path, text)
     engine.process(make_event(comment_payload(body="/dci-help")))
@@ -1412,14 +1886,15 @@ repos:
     ]
 
 
-def test_stdin_pr_body(tmp_path):
+def test_stdin_is_a_template(tmp_path):
     runner = FakeRunner()
     engine, _, _, _ = build(tmp_path, SIMPLE_CONFIG, runner=runner)
     engine.process(make_event(comment_payload(body="/dci-rerun")))
-    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "")]
+    # an empty body means no stdin at all
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, None)]
 
 
-def test_stdin_pr_body_uses_the_description_for_a_comment_event(tmp_path):
+def test_stdin_template_uses_the_description_of_a_comment_event(tmp_path):
     runner = FakeRunner()
     client = FakeClient(pr_body="TestLab: ocp-vanilla")
     engine, _, _, _ = build(tmp_path, SIMPLE_CONFIG, client=client, runner=runner)
@@ -1429,21 +1904,22 @@ def test_stdin_pr_body_uses_the_description_for_a_comment_event(tmp_path):
 
 PR_BODY_CONFIG = """
 commands:
-  launch: dci-auto-launch @url
+  launch: dci-auto-launch {{ event.pull_request.html_url }}
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: hints
-        only_if: '^(opened|synchronize|reopened)$'
-        match_pr_body: '^Test(@hints):'
+        match:
+          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: pr_body
+        stdin: "{{ event.pull_request.body }}"
 """
 
 
-def test_stdin_pr_body_feeds_the_exact_description_to_the_command(tmp_path):
+def test_stdin_template_feeds_the_exact_description_to_the_command(tmp_path):
     # dci-auto-launch parses the description of the pull request from its
     # stdin: the command must receive the body verbatim.
     body = "TestLab: ocp-vanilla\n\nDetails: some context"
@@ -1454,11 +1930,96 @@ def test_stdin_pr_body_feeds_the_exact_description_to_the_command(tmp_path):
 
 
 def test_launch_rule_without_stdin_does_not_receive_the_description(tmp_path):
-    text = PR_BODY_CONFIG.replace("        stdin: pr_body\n", "")
+    text = PR_BODY_CONFIG.replace(
+        '        stdin: "{{ event.pull_request.body }}"\n', ""
+    )
     runner = FakeRunner()
     engine, _, _, _ = build(tmp_path, text, runner=runner, hints=("Lab",))
     engine.process(make_event(pr_payload(action="opened", body="TestLab: ocp-vanilla")))
     assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, None)]
+
+
+#
+# lazy enrichment of the pull request data
+#
+
+
+def test_the_body_is_fetched_once_for_a_comment_event(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: hints
+        match: ['pull_request.body =~ ^TestLab:']
+        action: run
+        command: run
+        stdin: "{{ event.pull_request.body }}"
+"""
+    client = FakeClient(pr_body="TestLab: ocp")
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(comment_payload(body="recheck")))
+    # the matcher and the stdin template both read event.pull_request.body
+    assert client.read_kinds().count("get_pr_body") == 1
+    assert runner.calls == [("echo run", "TestLab: ocp")]
+
+
+def test_the_files_are_injected_for_a_pull_request_event(tmp_path):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: files
+        match: ['pull_request.files =~ roles/']
+        action: run
+        command: run
+"""
+    client = FakeClient(files=["roles/preflight/main.yml"])
+    engine, client, runner, _ = build(tmp_path, text, client=client)
+    engine.process(make_event(pr_payload()))
+    assert ("get_pr_files", REPO, 42) in client.reads
+    assert client.read_kinds().count("get_pr_files") == 1
+    assert runner.calls == [("echo run", None)]
+
+
+def test_the_raw_payload_is_not_mutated(tmp_path):
+    engine, client, runner, _ = build(tmp_path, PR_BODY_CONFIG, hints=("Lab",))
+    event = make_event(comment_payload(body="recheck"))
+    before = copy.deepcopy(event)
+    engine.process(event)
+    assert event == before
+
+
+def test_dry_run_enrichment_makes_no_network_access(tmp_path, capsys):
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: hints
+        match: ['pull_request.body !~ ^Never']
+        action: run
+        command: run
+        stdin: "{{ event.pull_request.body }}"
+"""
+    client = github_stream.GitHubClient(token="", dry_run=True)
+    config = github_stream.load_config(str(write_config(tmp_path, text)))
+    engine = github_stream.Engine(
+        config, client, github_stream.CommandRunner(dry_run=True), FakeAuth()
+    )
+    results = engine.process(make_event(comment_payload(body="recheck")))
+    # the intended API call and command are printed, nothing is executed
+    err = capsys.readouterr().err
+    assert f"+ GET {PR_URL}" in err
+    assert "+ COMMAND echo run" in err
+    assert results
 
 
 #
@@ -1651,7 +2212,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match_pr_body: '^Test(@hints):'
+        match: ['pull_request.body =~ ^Test({{ hints_pattern }}):']
         action: run
         command: run
 """
@@ -1663,12 +2224,13 @@ repos:
     assert runner.calls == []
 
 
-def test_hints_pattern_accepts_a_pool_specification():
-    rendered = github_stream.render("^Test(@hints):", {}, ["Bos2"])
-    assert re.search(rendered, "TestBos2: control-plane", re.MULTILINE)
-    assert re.search(rendered, "TestBos2+installed=true: control-plane", re.MULTILINE)
-    assert not re.search(rendered, "TestBos2b: control-plane", re.MULTILINE)
-    assert not re.search(rendered, "TestOther: control-plane", re.MULTILINE)
+def test_hints_pattern_accepts_a_pool_specification(tmp_path):
+    engine, _, _, _ = build(tmp_path, SIMPLE_CONFIG, hints=("Bos2",))
+    pattern = "^Test(" + engine.hints_pattern + "):"
+    assert re.search(pattern, "TestBos2: control-plane", re.MULTILINE)
+    assert re.search(pattern, "TestBos2+installed=true: control-plane", re.MULTILINE)
+    assert not re.search(pattern, "TestBos2b: control-plane", re.MULTILINE)
+    assert not re.search(pattern, "TestOther: control-plane", re.MULTILINE)
 
 
 def test_specification_hint_selects_the_hints_rule_and_launches(tmp_path):
@@ -1677,14 +2239,6 @@ def test_specification_hint_selects_the_hints_rule_and_launches(tmp_path):
     engine, _, _, _ = build(tmp_path, PR_BODY_CONFIG, runner=runner, hints=("Bos2",))
     engine.process(make_event(pr_payload(action="opened", body=body)))
     assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, body)]
-
-
-def test_render_keeps_the_pass_through_variables():
-    event = {"url": "u", "repo": "o/r"}
-    rendered = github_stream.render(
-        "dci-queue schedule p -- env T=@RESOURCE @url @QUEUE", event
-    )
-    assert rendered == "dci-queue schedule p -- env T=@RESOURCE u @QUEUE"
 
 
 #
@@ -1709,7 +2263,7 @@ def test_process_stream_reloads_the_configuration(tmp_path):
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
-    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "")]
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, None)]
     assert client.calls == [
         ("status", "pending", "waiting for a DCI job"),
         ("comment", COMMENTS_URL, "hello"),
@@ -1732,7 +2286,7 @@ def test_process_stream_survives_malformed_events_and_config(tmp_path, caplog):
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
-    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "")]
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, None)]
     assert "skipping malformed event" in caplog.text
     assert "invalid YAML" in caplog.text
     assert "unknown key 'unknown'" in caplog.text
@@ -1756,7 +2310,7 @@ def test_process_stream_survives_a_malformed_repository_payload(tmp_path):
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
-    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "")]
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, None)]
 
 
 def test_process_stream_rejects_an_empty_hint_command(tmp_path, caplog):
@@ -1773,7 +2327,7 @@ def test_process_stream_rejects_an_empty_hint_command(tmp_path, caplog):
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
     assert "hint_command must not be empty" in caplog.text
-    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "")]
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, None)]
 
 
 def test_process_stream_survives_a_client_error(tmp_path, caplog):
@@ -1803,7 +2357,9 @@ repos:
     voting: true
     rules:
       - name: dci-rerun
-        match: '(?i)^\\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
 """
@@ -1896,7 +2452,9 @@ repos:
     voting: true
     rules:
       - name: dci-rerun
-        match: '(?i)^\\s*/dci-rerun'
+        match:
+          - 'action == created'
+          - 'comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
 """
@@ -1918,9 +2476,6 @@ repos:
 #
 # AC15: packaging, examples and documentation
 #
-
-
-ROOT = pathlib.Path(github_stream.__file__).resolve().parent.parent
 
 
 def test_no_reference_to_the_legacy_configuration():
@@ -1948,6 +2503,104 @@ def test_examples_are_yaml():
         assert isinstance(yaml.safe_load(path.read_text(encoding="utf-8")), dict)
 
 
+def build_example(name, hints=(), pr_body="", files=()):
+    "build an engine from one of the shipped examples"
+    config = github_stream.load_config(str(ROOT / "examples" / name))
+    client = FakeClient(pr_body=pr_body, files=files)
+    runner = FakeRunner()
+    engine = github_stream.Engine(config, client, runner, FakeAuth(), hints)
+    return engine, runner
+
+
+def test_the_reference_example_dispatches_the_expected_commands():
+    engine, runner = build_example("github-stream.yml.example", hints=("Lab",))
+    # a "/dci-rerun" comment on a voting repository runs the check
+    engine.process(
+        make_event(comment_payload(body="/dci-rerun", repo="dci-labs/example"))
+    )
+    assert runner.calls == [(f"dci-pipeline-check {PR_HTML_URL} -p my-pool", None)]
+    # a "recheck" comment too
+    runner.calls.clear()
+    engine.process(make_event(comment_payload(body="recheck", repo="dci-labs/example")))
+    assert runner.calls == [(f"dci-pipeline-check {PR_HTML_URL} -p my-pool", None)]
+    # a new pull request with a Test<hint>: description launches through
+    # dci-auto-launch, with the description on its stdin
+    runner.calls.clear()
+    engine.process(
+        make_event(
+            pr_payload(action="opened", body="TestLab: ocp", repo="dci-labs/example")
+        )
+    )
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "TestLab: ocp")]
+    # a comment from a bot on another repository of the organizations is
+    # ignored by the catch-all entry
+    runner.calls.clear()
+    engine.process(
+        make_event(comment_payload(body="/dci-rerun", repo="dci-labs/other"))
+    )
+    assert runner.calls == []
+
+
+def test_the_bos2_example_dispatches_the_expected_commands():
+    engine, runner = build_example("github-stream-bos2.yml.example", hints=("Lab",))
+    # a comment asking for a rerun launches nothing: only the pull
+    # request events are handled by this configuration
+    engine.process(make_event(comment_payload(body="/dci-rerun")))
+    assert runner.calls == []
+    # a trailer-only force push by the bot is ignored
+    engine.process(make_event(pr_payload(action="synchronize", sender="grout-bot")))
+    assert runner.calls == []
+    # a new pull request with hints launches through dci-auto-launch,
+    # with the description on its stdin
+    engine.process(make_event(pr_payload(action="opened", body="TestLab: ocp")))
+    assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "TestLab: ocp")]
+    # a new pull request without hints gets the default pipeline
+    runner.calls.clear()
+    engine.process(make_event(pr_payload(action="opened", body="no hints")))
+    assert runner.calls == [
+        (f"dci-pipeline-check {PR_HTML_URL} -p baremetal grout-test", None)
+    ]
+
+
+def test_the_vcp_example_dispatches_the_expected_commands():
+    engine, runner = build_example("github-stream-vcp.yml.example", hints=("Bos2",))
+    certsuite = "redhat-best-practices-for-k8s/certsuite"
+    collection = "redhatci/ansible-collection-redhatci-ocp"
+    # a "/dci-rerun" comment on the certsuite repository runs the check
+    engine.process(make_event(comment_payload(body="/dci-rerun", repo=certsuite)))
+    assert runner.calls == [
+        (f"dci-pipeline-check {PR_HTML_URL} -p certsuite-green", None)
+    ]
+    # a new pull request with hints on the collection launches through
+    # dci-auto-launch, with the description on its stdin
+    runner.calls.clear()
+    engine.process(
+        make_event(
+            pr_payload(action="opened", body="TestBos2: control-plane", repo=collection)
+        )
+    )
+    assert runner.calls == [
+        ("dci-auto-launch " + PR_HTML_URL, "TestBos2: control-plane")
+    ]
+    # a pull request touching a role runs the job of that role only
+    runner.calls.clear()
+    engine, runner = build_example(
+        "github-stream-vcp.yml.example",
+        hints=("Bos2",),
+        files=("roles/preflight/tasks/main.yml",),
+    )
+    engine.process(make_event(pr_payload(action="synchronize", repo=collection)))
+    assert runner.calls == [
+        (f"dci-pipeline-check {PR_HTML_URL} -p preflight-green", None)
+    ]
+    # a merged pull request on the certsuite repository is checked again
+    runner.calls.clear()
+    engine.process(make_event(pr_payload(action="closed", merged=True, repo=certsuite)))
+    assert runner.calls == [
+        (f"dci-pipeline-check {PR_HTML_URL} -p certsuite-green", None)
+    ]
+
+
 def test_console_script_is_declared():
     setup_py = (ROOT / "setup.py").read_text(encoding="utf-8")
     assert "dci-github-stream=dcipipeline.github_stream:main" in setup_py
@@ -1956,6 +2609,16 @@ def test_console_script_is_declared():
 def test_rpm_spec_lists_the_console_script():
     spec = (ROOT / "dci-pipeline.spec").read_text(encoding="utf-8")
     assert "%{_bindir}/dci-github-stream" in spec
+
+
+def test_rpm_spec_requires_jinja2():
+    spec = (ROOT / "dci-pipeline.spec").read_text(encoding="utf-8")
+    assert "Requires:       python3-jinja2" in spec
+
+
+def test_requirements_list_jinja2():
+    requirements = (ROOT / "requirements.txt").read_text(encoding="utf-8")
+    assert "jinja2" in requirements.split()
 
 
 def test_examples_are_packaged():
@@ -1972,6 +2635,9 @@ def test_readme_documents_the_tool():
         "send_pending_msg",
         "DCI / DCI Job",
         "~/.config/dci-pipeline/github-stream.yml",
+        "match:",
+        "{{ event.pull_request.html_url }}",
+        "shquote",
     ):
         assert expected in readme
     assert "/etc/dci-pipeline/github-stream.yml" not in readme
@@ -2094,12 +2760,12 @@ repos:
     voting: false
     rules:
       - name: first
-        match_pr_body: '^Test'
+        match: ['pull_request.body =~ ^Test']
         action: run
         command: launch
         continue: true
       - name: second
-        match_pr_body: '/help'
+        match: ['pull_request.body =~ /help']
         action: comment
         comment: "hello"
 """
@@ -2198,18 +2864,21 @@ def test_log_file_rotates_while_the_writer_runs(tmp_path):
     assert (log.parent / (log.name + ".2")).is_file()
 
 
-# test_github_stream.py ends here
-
-
-def test_verbose_cli_logs_unselected_stream_lines():
-    command = [github_stream.sys.executable, github_stream.__file__]
+def test_verbose_cli_logs_unselected_stream_lines(tmp_path):
+    config = write_config(tmp_path, "hint_command: ['true']\n" + OTHER_REPO_CONFIG)
+    command = [
+        github_stream.sys.executable,
+        github_stream.__file__,
+        "--config",
+        str(config),
+    ]
     payload = json.dumps({"event": "push", "body": "private-payload-marker"}) + "\n"
     verbose = github_stream.subprocess.run(
         command + ["--verbose"], input=payload, capture_output=True, text=True
     )
     assert verbose.returncode == 0
     assert "received stream line 1" in verbose.stderr
-    assert "skipping unsupported GitHub event 'push'" in verbose.stderr
+    assert "no configuration for the repository" in verbose.stderr
     assert "private-payload-marker" not in verbose.stderr
     normal = github_stream.subprocess.run(
         command, input=payload, capture_output=True, text=True
@@ -2218,7 +2887,7 @@ def test_verbose_cli_logs_unselected_stream_lines():
     assert "received stream line" not in normal.stderr
 
 
-def test_unselected_rule_logs_selector_without_event_body(tmp_path, caplog):
+def test_unselected_rule_logs_condition_without_event_body(tmp_path, caplog):
     caplog.set_level(logging.DEBUG, logger=github_stream.LOG.name)
     config = write_config(
         tmp_path,
@@ -2230,7 +2899,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match_pr_body: '^TestLab:'
+        match: ['pull_request.body =~ ^TestLab:']
         command: check
 """,
     )
@@ -2243,7 +2912,7 @@ repos:
         FakeAuth(),
     )
     assert "processing pull_request event, action=opened" in caplog.text
-    assert "rule hints not selected (match_pr_body)" in caplog.text
+    assert "rule hints not selected (pull_request.body =~ ^TestLab:)" in caplog.text
     assert "no rule selected" in caplog.text
     assert "private-payload-marker" not in caplog.text
     assert not runner.calls
@@ -2285,3 +2954,6 @@ def test_dry_run_does_not_log_a_command_exit(tmp_path, caplog):
     engine.process(make_event(comment_payload()))
     assert "would run command" in caplog.text
     assert "exited with code" not in caplog.text
+
+
+# test_github_stream.py ends here
