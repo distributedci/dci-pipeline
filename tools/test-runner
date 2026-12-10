@@ -47,8 +47,8 @@ PROJECTS_REGEX=${PROJECTS_REGEX%|}
 
 # ansible-core stable version and its minimal python supported version
 # https://docs.ansible.com/projects/ansible/latest/reference_appendices/release_and_maintenance.html#ansible-core-support-matrix
-ANSIBLE_CORE_STABLE_VER="2.21.0"
-MIN_PY_VER=3.12
+ANSIBLE_CORE_STABLE_VER="2.22.0"
+MIN_PY_VER=3.13
 
 error() {
     ERROR="$1"
