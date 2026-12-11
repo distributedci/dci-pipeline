@@ -1,6 +1,6 @@
 Name:           dci-pipeline
 # to keep in sync with setup.py and Dockerfile
-Version:        0.20.0
+Version:        0.21.0
 Release:        1.VERS%{?dist}
 Summary:        CI pipeline management for DCI jobs
 License:        ASL 2.0
@@ -49,9 +49,11 @@ CI pipeline management for DCI jobs (via podman)
 %package -n dci-queue
 Summary:        dci-queue utility
 Requires:       cronie
+Requires:       python3
 
 %description -n dci-queue
-Queue management for dci-pipeline
+Queue management for dci-pipeline. Standalone: does not require the
+dci-pipeline package (Python modules and CLI ship in this subpackage).
 
 %prep
 %autosetup -n %{name}-%{version}
@@ -124,6 +126,7 @@ exit 0
 %license LICENSE
 %doc README.md
 %{python3_sitelib}/*
+%exclude %{python3_sitelib}/dciqueue
 %{_bindir}/dci-pipeline
 %{_bindir}/dci-auto-launch
 %{_bindir}/dci-github-stream
@@ -163,9 +166,15 @@ exit 0
 
 %files -n dci-queue
 %{_bindir}/dci-queue
+%{python3_sitelib}/dciqueue
+%config(noreplace) %{_sysconfdir}/bash_completion.d/dci-queue
 %attr(2770, dci-queue, dci-queue) /var/lib/dci-queue
 
 %changelog
+* Fri Dec 11 2026 Pierre Blanc <pblanc@redhat.com> 0.21.0-1
+- Make dci-queue standalone: ship dciqueue Python modules and a direct
+  CLI wrapper so dci-pipeline-podman works without the dci-pipeline RPM
+
 * Tue Dec 08 2026 Coding Agent <dcibot@redhat.com> 0.20.0-1
 - dci-github-stream: config-driven event handling with JSON-field match
   conditions and Jinja templates (breaking configuration format change)
