@@ -2053,20 +2053,19 @@ Install hooks into a specific repository:
 $ dci-install-git-hooks /path/to/repo
 ```
 
-The command creates symlinks in `.git/hooks/` pointing to the hook
-scripts shipped with `dci-pipeline`. If a hook already exists, it is
-skipped.
+The command creates symlinks in Git's hooks directory pointing to the hook
+scripts shipped with `dci-pipeline`. It works from a regular checkout or a
+linked worktree. If a hook already exists, it is skipped.
 
 #### What the hooks do
 
 1. **pre-commit**: runs `gitleaks git --pre-commit` on staged changes.
-   If no secrets are found, it generates a signature containing the
-   gitleaks version, a UTC timestamp, and the git tree hash of the
-   staged content. The signature and its SHA-256 hash are stored in
-   `.git/.gitleaks_data`.
+   If no secrets are found, it records the gitleaks version in the current
+   worktree's Git directory. A failed scan removes any earlier marker.
 
 2. **commit-msg**: appends the `Gitleaks-Sign` and `Gitleaks-Hash`
-   trailers from `.git/.gitleaks_data` to the commit message.
+   trailers to the commit message using the gitleaks version, current UTC
+   timestamp, and staged tree hash, then removes the marker.
 
 #### CI verification
 
