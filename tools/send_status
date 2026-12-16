@@ -21,23 +21,40 @@
 set -ex
 
 # Check for the required arguments
-if [ $# -lt 3 ]; then
+usage() {
     cat <<EOF
-Usage: $0 [-f] <DIR> <state> <description> [<DCI job url>]
+Usage: $0 [-f] [-j <json>] <DIR> <state> <description> [<DCI job url>]
 
   -f means do not verify the status of the Github check.
+  -j updates the <json> pull-request file only. Without it, every *.json in
+     <DIR> receives the same status.
   <DIR> is the top directory where the change is stored.
   <state> can be pending, success, error, failure.
   <description> is the text to display in Github or Gerrit.
 EOF
-    exit 1
-fi
+}
 
-if [ "$1" = "-f" ]; then
-    FORCE=1
-    shift
-else
-    FORCE=
+FORCE=
+ONLY_JSON=
+while [ $# -ge 1 ]; do
+    case "$1" in
+        -f)
+            FORCE=1
+            shift
+            ;;
+        -j)
+            ONLY_JSON=$2
+            shift 2
+            ;;
+        *)
+            break
+            ;;
+    esac
+done
+
+if [ $# -lt 3 ]; then
+    usage
+    exit 1
 fi
 
 DIR="$1"
@@ -73,8 +90,15 @@ if [ ! -d "$DIR" ]; then
     exit 1
 fi
 
-# process all the json files representing the various parts of the change
-for json in $(ls $DIR/*.json); do
+# One file when -j is set. Otherwise every part of the change, all with
+# the same description and URL.
+if [ -n "$ONLY_JSON" ]; then
+    JSONS=("$ONLY_JSON")
+else
+    JSONS=($(ls $DIR/*.json))
+fi
+
+for json in "${JSONS[@]}"; do
     # Gerrit
     if [ $(jq -r .url $json) = null ]; then
         if [ -z $GERRIT_SSH_LOGIN ] || [ -z $GERRIT_SSH_ID ]; then
