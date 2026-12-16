@@ -22,12 +22,12 @@ commands:
   # dci-auto-launch reads the description of the pull request from its
   # stdin: every rule running it must set a stdin template, otherwise no
   # job is launched.
-  launch: dci-auto-launch {{ event.pull_request.html_url }}
+  launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
   # dci-pipeline-check does not read stdin: the rules running these
   # commands must not set a stdin template.
-  certsuite: dci-pipeline-check {{ event.pull_request.html_url }} -p certsuite-green
-  preflight: dci-pipeline-check {{ event.pull_request.html_url }} -p preflight-green
-  ocp: dci-pipeline-check {{ event.pull_request.html_url }} -p openshift
+  certsuite: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p certsuite-green
+  preflight: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p preflight-green
+  ocp: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p openshift
 
 repos:
 
@@ -45,38 +45,38 @@ repos:
       # gets the description of the pull request on its stdin.
       - name: hints
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: certsuite
       # "recheck"/"retest": launch the jobs described by the pull request,
       # with the description on the stdin of dci-auto-launch.
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
       # The pull request landed: check the merged code.
       - name: merged
         match:
-          - 'action == closed'
-          - 'pull_request.merged == true'
+          - 'data.github.payload.action == closed'
+          - 'data.github.payload.pull_request.merged == true'
         action: run
         command: certsuite
       # The dci-disable label was removed: check the pull request now.
       - name: unlabeled
         match:
-          - 'action == unlabeled'
-          - 'label.name =~ ^dci-disable$'
+          - 'data.github.payload.action == unlabeled'
+          - 'data.github.payload.label.name =~ ^dci-disable$'
         action: run
         command: certsuite
 
@@ -90,8 +90,8 @@ repos:
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
         auth:
           orgs:
             - dci-labs
@@ -100,8 +100,8 @@ repos:
         command: preflight
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: preflight
 
@@ -115,34 +115,34 @@ repos:
       # description goes to the stdin of dci-auto-launch.
       - name: hints
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
       # "recheck"/"retest": launch the jobs described by the pull request,
       # the description being fed to dci-auto-launch on its stdin.
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
       - name: preflight
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
           # one combined regex per legacy file_match + ignore_files: the
           # (?!...\.md$) lookahead rejects the markdown files before the
           # rest of the pattern matches the remaining files.
-          - 'pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
+          - 'data.github.payload.pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
         action: run
         command: preflight
         continue: true
       - name: certsuite
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
         action: run
         command: certsuite
 

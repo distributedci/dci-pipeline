@@ -207,9 +207,32 @@ def issues_payload(action="opened", repo=REPO, sender="alice"):
     }
 
 
+def envelope(payload, event=None):
+    "wrap a GitHub webhook payload the way the DCI events stream does"
+    payload = dict(payload)
+    if event is None:
+        event = payload.pop("x-github-event", "")
+    return {
+        "event": "github." + REPO.replace("/", ".") + "." + event,
+        "timestamp": "2026-12-16T12:00:00+00:00",
+        "data": {
+            "github": {
+                "event": event,
+                "delivery_id": "0ea24f60-0000-0000-0000-00000000000",
+                "payload": payload,
+            }
+        },
+    }
+
+
+def stream_line(payload, event=None):
+    "serialize a webhook payload wrapped in the stream envelope"
+    return json.dumps(envelope(payload, event))
+
+
 def make_event(payload):
-    "parse a payload the way the stream does"
-    return github_stream.parse_event(json.dumps(payload))
+    "parse a webhook payload wrapped in the stream envelope"
+    return github_stream.parse_event(stream_line(payload))
 
 
 def write_config(tmp_path, text, name="github-stream.yml"):
@@ -231,7 +254,7 @@ def build(tmp_path, text, client=None, runner=None, auth=None, hints=()):
 
 SIMPLE_CONFIG = """
 commands:
-  launch: dci-auto-launch {{ event.pull_request.html_url }}
+  launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
   no-check: |
     send_pending_msg "waiting for a DCI job"
     send_success_msg "SUCCESS"
@@ -242,11 +265,11 @@ repos:
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
 """
 
 # a valid configuration whose only repository pattern never matches the
@@ -257,7 +280,7 @@ repos:
     voting: false
     rules:
       - name: unused
-        match: ['comment.body =~ ^/unused']
+        match: ['data.github.payload.comment.body =~ ^/unused']
         action: ignore
 """
 
@@ -270,22 +293,28 @@ repos:
 def test_parse_comment_event():
     event = make_event(comment_payload(body="recheck", sender="alice"))
     assert event["event_name"] == "issue_comment"
-    assert event["action"] == "created"
-    assert event["comment"]["body"] == "recheck"
-    assert event["repository"]["full_name"] == REPO
-    assert event["issue"]["number"] == 42
-    assert event["issue"]["pull_request"]["url"] == PR_URL
-    assert event["sender"]["login"] == "alice"
+    payload = event["data"]["github"]["payload"]
+    assert payload["action"] == "created"
+    assert payload["comment"]["body"] == "recheck"
+    assert payload["repository"]["full_name"] == REPO
+    assert payload["issue"]["number"] == 42
+    assert payload["issue"]["pull_request"]["url"] == PR_URL
+    assert payload["sender"]["login"] == "alice"
 
 
 def test_parse_pull_request_event():
     event = make_event(pr_payload(body="TestLab: ocp", action="synchronize"))
     assert event["event_name"] == "pull_request"
-    assert event["action"] == "synchronize"
-    assert event["pull_request"]["body"] == "TestLab: ocp"
-    assert event["pull_request"]["base"]["ref"] == "main"
-    assert event["pull_request"]["head"]["sha"] == "deadbeef"
-    assert event["repository"]["full_name"] == REPO
+    payload = event["data"]["github"]["payload"]
+    assert payload["action"] == "synchronize"
+    assert payload["pull_request"]["body"] == "TestLab: ocp"
+    assert payload["pull_request"]["base"]["ref"] == "main"
+    assert payload["pull_request"]["head"]["sha"] == "deadbeef"
+    assert payload["repository"]["full_name"] == REPO
+    # the envelope of the stream stays part of the event
+    assert event["event"] == "github.dci-labs.grout.pull_request"
+    assert event["timestamp"] == "2026-12-16T12:00:00+00:00"
+    assert event["data"]["github"]["delivery_id"]
 
 
 def test_parse_event_skips_malformed_lines():
@@ -297,72 +326,41 @@ def test_parse_event_skips_malformed_lines():
 
 
 def test_parse_event_accepts_bytes():
-    event = github_stream.parse_event(json.dumps(comment_payload()).encode())
-    assert event["comment"]["body"] == "/dci-rerun"
+    event = github_stream.parse_event(stream_line(comment_payload()).encode())
+    payload = event["data"]["github"]["payload"]
+    assert payload["comment"]["body"] == "/dci-rerun"
 
 
 def test_parse_event_injects_the_event_name():
-    payload = comment_payload()
-    payload["X-GitHub-Event"] = "issue_comment"
-    event = github_stream.parse_event(json.dumps(payload))
+    # the GitHub event name of the envelope names the event
+    event = make_event(comment_payload())
     assert event["event_name"] == "issue_comment"
-    assert event["X-GitHub-Event"] == "issue_comment"
-    payload = comment_payload()
-    payload["event"] = "Issue_Comment"
-    event = github_stream.parse_event(json.dumps(payload))
-    assert event["event_name"] == "issue_comment"
-    payload = pr_payload()
-    del payload["x-github-event"]
-    event = github_stream.parse_event(json.dumps(payload))
-    assert event["event_name"] == ""
+    # the other events of the stream are named by their routing key
+    event = github_stream.parse_event(
+        json.dumps({"event": "dci.topic.component.created", "data": {}})
+    )
+    assert event["event_name"] == "dci.topic.component.created"
+    event = github_stream.parse_event(json.dumps({"event": "heartbeat", "data": {}}))
+    assert event["event_name"] == "heartbeat"
+    # an event carrying no name at all still flows through
+    assert github_stream.parse_event('{"data": {}}')["event_name"] == ""
 
 
-def test_parse_event_falls_back_to_issue_comment_without_event_name():
-    # the production stream carries payloads with no event name: a
-    # payload with both an issue and a comment object is an issue
-    # comment, so the legacy comment handling keeps working
-    payload = comment_payload()
-    del payload["x-github-event"]
-    event = make_event(payload)
-    assert event["event_name"] == "issue_comment"
-    # the fallback is structural and exact: an explicit event name
-    # still wins over the structure
-    payload["event"] = "push"
-    assert make_event(payload)["event_name"] == "push"
-    # a pull request event carries no issue and no comment object
-    payload = pr_payload()
-    del payload["x-github-event"]
-    assert make_event(payload)["event_name"] == ""
-    # a comment without an issue object is not an issue comment
-    payload = comment_payload()
-    del payload["x-github-event"]
-    del payload["issue"]
-    assert make_event(payload)["event_name"] == ""
-    # a review comment carries a comment and a pull request but no
-    # issue object: it is not handled as an issue comment
-    payload = review_comment_payload()
-    assert make_event(payload)["event_name"] == ""
-
-
-def test_nameless_comment_event_dispatches_with_the_synthetic_pr(tmp_path):
-    # a comment payload without any event name key still fetches the
-    # description of the pull request through the synthetic pull request
+def test_dci_events_stream_comment_event_dispatches(tmp_path):
+    # a comment event of the stream dispatches through the synthetic
+    # pull request
     client = FakeClient(pr_body="TestLab: ocp-vanilla")
     engine, client, runner, _ = build(tmp_path, SIMPLE_CONFIG, client=client)
-    payload = comment_payload()
-    del payload["x-github-event"]
-    engine.process(make_event(payload))
+    engine.process(make_event(comment_payload(body="/dci-rerun")))
     assert ("get_pr_body", PR_URL) in client.reads
     assert runner.calls == [("dci-auto-launch " + PR_HTML_URL, "TestLab: ocp-vanilla")]
 
 
-def test_nameless_comment_event_inherits_the_repository_auth(tmp_path):
-    # without the structural fallback, a nameless comment event from
-    # any sender would dispatch with no authorization check at all
+def test_dci_events_stream_event_keeps_the_comment_auth(tmp_path):
+    # the comment events keep their specific authorization: an
+    # unauthorized sender is refused
     engine, client, runner, auth = build(tmp_path, AUTH_CONFIG, auth=FakeAuth(False))
-    payload = comment_payload(sender="mallory")
-    del payload["x-github-event"]
-    results = engine.process(make_event(payload))
+    results = engine.process(make_event(comment_payload(sender="mallory")))
     assert auth.requests != []
     assert runner.calls == []
     assert client.calls == [
@@ -371,18 +369,85 @@ def test_nameless_comment_event_inherits_the_repository_auth(tmp_path):
     assert [item["action"] for item in results] == []
 
 
+def test_a_nameless_comment_payload_is_not_a_comment_event(tmp_path):
+    # only the event name of the envelope makes an issue comment: a
+    # payload with an issue and a comment object but no event name is
+    # neither dispatched nor authorized as a comment
+    client = FakeClient(pr_body="TestLab: ocp-vanilla")
+    engine, client, runner, auth = build(
+        tmp_path, SIMPLE_CONFIG, client=client, auth=FakeAuth(False)
+    )
+    payload = comment_payload()
+    del payload["x-github-event"]
+    engine.process(make_event(payload))
+    assert auth.requests == []
+    assert client.reads == []
+    assert runner.calls == []
+
+
+def test_dci_events_select_a_block_by_routing_key(tmp_path):
+    # the events of the stream carrying no repository are matched
+    # against their routing key, so the dci.* events are open to the
+    # rules like the GitHub webhooks
+    text = """
+commands:
+  run: echo run
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: recheck
+        match:
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ recheck'
+        action: run
+        command: run
+  "dci\\\\..*":
+    voting: false
+    rules:
+      - name: component
+        match: ['event == dci.topic.component.created']
+        action: run
+        command: run
+"""
+    engine, client, runner, _ = build(tmp_path, text)
+    results = engine.process(
+        github_stream.parse_event(
+            json.dumps(
+                {
+                    "event": "dci.topic.component.created",
+                    "timestamp": "t",
+                    "data": {"component": {"id": "c1"}},
+                }
+            )
+        )
+    )
+    assert [item["action"] for item in results] == ["run", "command"]
+    assert runner.calls == [("echo run", None)]
+    # a heartbeat selects no block
+    runner.calls.clear()
+    results = engine.process(
+        github_stream.parse_event(
+            json.dumps({"event": "heartbeat", "timestamp": "t", "data": {}})
+        )
+    )
+    assert runner.calls == []
+    assert results == []
+
+
 def test_parse_event_does_not_gate_actions_or_event_kinds():
-    # every event kind and every action now flows through: selecting the
+    # every event kind and every action flows through: selecting the
     # events is the job of the match conditions of the rules
     event = make_event(comment_payload(body="/dci-rerun", action="edited"))
-    assert event["action"] == "edited"
+    payload = event["data"]["github"]["payload"]
+    assert payload["action"] == "edited"
     event = make_event(comment_payload(body="/dci-rerun", action="deleted"))
-    assert event["action"] == "deleted"
+    payload = event["data"]["github"]["payload"]
+    assert payload["action"] == "deleted"
     payload = {"x-github-event": "push", "repository": repo_payload()}
-    event = github_stream.parse_event(json.dumps(payload))
+    event = github_stream.parse_event(stream_line(payload))
     assert event["event_name"] == "push"
-    payload = review_payload()
-    event = github_stream.parse_event(json.dumps(payload))
+    event = make_event(review_payload())
     assert event["event_name"] == "pull_request_review"
 
 
@@ -415,7 +480,7 @@ def test_edited_comment_does_not_dispatch_a_job(tmp_path):
     client = FakeClient()
     runner = FakeRunner()
     events = [
-        json.dumps(comment_payload(body="/dci-rerun", action=action))
+        stream_line(comment_payload(body="/dci-rerun", action=action))
         for action in ("edited", "deleted")
     ]
     github_stream.process_stream(events, str(path), client, runner, FakeAuth())
@@ -488,7 +553,7 @@ repos:
     voting: false
     rules:
       - name: recheck
-        match: ['comment.body recheck']
+        match: ['data.github.payload.comment.body recheck']
         action: ignore
 """
     path = write_config(tmp_path, text)
@@ -506,7 +571,7 @@ repos:
     voting: false
     rules:
       - name: recheck
-        match: ['comment.body =~ ([a-z']
+        match: ['data.github.payload.comment.body =~ ([a-z']
         action: ignore
 """
     path = write_config(tmp_path, text)
@@ -560,7 +625,7 @@ repos:
     voting: false
     rules:
       - name: recheck
-        match: ['comment.body =~ {{ pattern }}']
+        match: ['data.github.payload.comment.body =~ {{ pattern }}']
         action: ignore
 """
     path = write_config(tmp_path, text)
@@ -633,13 +698,13 @@ repos:
 def test_config_accepts_pass_through_variables(tmp_path):
     text = """
 commands:
-  launch: dci-queue schedule mypool -- env TOKEN=@RESOURCE dci-pipeline-check {{ event.pull_request.html_url }} -p @QUEUE
+  launch: dci-queue schedule mypool -- env TOKEN=@RESOURCE dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p @QUEUE
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: recheck
-        match: ['action == created']
+        match: ['data.github.payload.action == created']
         action: run
         command: launch
 """
@@ -739,7 +804,7 @@ def test_explicit_config_wins_over_the_env_var(tmp_path, monkeypatch):
     monkeypatch.setenv(github_stream.CONFIG_ENV, "/nonexistent/from-env.yml")
     explicit = write_config(tmp_path, "repos: {}\n", name="explicit.yml")
     stream = tmp_path / "events.jsonl"
-    stream.write_text(json.dumps(comment_payload()), encoding="utf-8")
+    stream.write_text(stream_line(comment_payload()), encoding="utf-8")
     loaded = []
     real_load_config = github_stream.load_config
 
@@ -768,15 +833,15 @@ repos:
     voting: false
     rules:
       - name: broken
-        match: ['comment.body =~ ^/dci-rerun']
+        match: ['data.github.payload.comment.body =~ ^/dci-rerun']
         action: ignore
       - name: invalid
-        match: ['comment.body recheck']
+        match: ['data.github.payload.comment.body recheck']
         action: ignore
 """
     path = write_config(tmp_path, text)
     stream = tmp_path / "events.jsonl"
-    stream.write_text(json.dumps(comment_payload()) + "\n", encoding="utf-8")
+    stream.write_text(stream_line(comment_payload()) + "\n", encoding="utf-8")
     assert (
         github_stream.main(
             ["dci-github-stream", "--config", str(path), "--dry-run", str(stream)]
@@ -804,11 +869,11 @@ repos:
     voting: false
     rules:
       - name: first
-        match: ['comment.body =~ recheck']
+        match: ['data.github.payload.comment.body =~ recheck']
         action: run
         command: first
       - name: second
-        match: ['comment.body =~ recheck']
+        match: ['data.github.payload.comment.body =~ recheck']
         action: run
         command: second
 """
@@ -822,12 +887,12 @@ repos:
     voting: false
     rules:
       - name: first
-        match: ['comment.body =~ recheck']
+        match: ['data.github.payload.comment.body =~ recheck']
         action: run
         command: first
         continue: true
       - name: second
-        match: ['comment.body =~ recheck']
+        match: ['data.github.payload.comment.body =~ recheck']
         action: run
         command: second
 """
@@ -960,7 +1025,9 @@ def test_reference_example_reaches_the_second_repository():
     engine = github_stream.Engine(config, FakeClient(), FakeRunner(), FakeAuth())
 
     def find(full_name):
-        return engine.find_repo({"repository": {"full_name": full_name}})
+        return engine.find_repo(
+            {"data": {"github": {"payload": {"repository": {"full_name": full_name}}}}}
+        )
 
     # "dci-labs/example" must not capture "dci-labs/example-bis"
     assert find("dci-labs/example").pattern == "dci-labs/example"
@@ -981,8 +1048,8 @@ repos:
     rules:
       - name: match
         match:
-          - 'action == created'
-          - 'comment.body =~ ^\\s*recheck\\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ ^\\s*recheck\\s*$'
         action: run
         command: run
 """
@@ -1009,7 +1076,7 @@ repos:
     voting: false
     rules:
       - name: opened
-        match: ['action =~ ^(opened|reopened)$']
+        match: ['data.github.payload.action =~ ^(opened|reopened)$']
         action: run
         command: run
 """
@@ -1029,7 +1096,7 @@ repos:
     voting: false
     rules:
       - name: main
-        match: ['pull_request.base.ref =~ ^(main|master)$']
+        match: ['data.github.payload.pull_request.base.ref =~ ^(main|master)$']
         action: run
         command: run
 """
@@ -1049,7 +1116,7 @@ repos:
     voting: false
     rules:
       - name: bot
-        match: ['sender.login !~ ^grout-bot$']
+        match: ['data.github.payload.sender.login !~ ^grout-bot$']
         action: run
         command: run
       - name: other
@@ -1070,7 +1137,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match: ['pull_request.body =~ ^Test(Lab|Workload):']
+        match: ['data.github.payload.pull_request.body =~ ^Test(Lab|Workload):']
         action: run
         command: run
 """
@@ -1090,7 +1157,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match: ['pull_request.body =~ ^TestLab:']
+        match: ['data.github.payload.pull_request.body =~ ^TestLab:']
         action: run
         command: run
 """
@@ -1110,7 +1177,7 @@ repos:
     voting: false
     rules:
       - name: launch
-        match: ['pull_request.body !~ (?i)^Test-Hints?:\\s*no-check']
+        match: ['data.github.payload.pull_request.body !~ (?i)^Test-Hints?:\\s*no-check']
         action: run
         command: run
 """
@@ -1135,7 +1202,7 @@ repos:
     rules:
       - name: roles
         match:
-          - 'pull_request.files =~ ^(?!.*\\.md$).*roles/preflight'
+          - 'data.github.payload.pull_request.files =~ ^(?!.*\\.md$).*roles/preflight'
         action: run
         command: run
 """
@@ -1165,7 +1232,7 @@ repos:
     voting: false
     rules:
       - name: files
-        match: ['pull_request.files =~ roles/']
+        match: ['data.github.payload.pull_request.files =~ roles/']
         action: run
         command: run
 """
@@ -1188,7 +1255,7 @@ repos:
     voting: false
     rules:
       - name: files
-        match: ['pull_request.files !~ \\.md$']
+        match: ['data.github.payload.pull_request.files !~ \\.md$']
         action: run
         command: run
 """
@@ -1213,8 +1280,8 @@ repos:
     rules:
       - name: merged
         match:
-          - 'action == closed'
-          - 'pull_request.merged == true'
+          - 'data.github.payload.action == closed'
+          - 'data.github.payload.pull_request.merged == true'
         action: run
         command: run
 """
@@ -1234,7 +1301,7 @@ repos:
     voting: false
     rules:
       - name: number
-        match: ['pull_request.number == 42']
+        match: ['data.github.payload.pull_request.number == 42']
         action: run
         command: run
 """
@@ -1254,7 +1321,7 @@ repos:
     voting: false
     rules:
       - name: merged
-        match: ['pull_request.merged == null']
+        match: ['data.github.payload.pull_request.merged == null']
         action: run
         command: run
 """
@@ -1275,8 +1342,8 @@ repos:
     rules:
       - name: unlabeled
         match:
-          - 'action == unlabeled'
-          - 'label.name =~ ^dci-disable$'
+          - 'data.github.payload.action == unlabeled'
+          - 'data.github.payload.label.name =~ ^dci-disable$'
         action: run
         command: run
 """
@@ -1297,8 +1364,8 @@ repos:
     rules:
       - name: quoted
         match:
-          - "action == 'created'"
-          - 'comment.body == "/dci-rerun"'
+          - "data.github.payload.action == 'created'"
+          - 'data.github.payload.comment.body == "/dci-rerun"'
         action: run
         command: run
 """
@@ -1318,7 +1385,7 @@ repos:
     voting: false
     rules:
       - name: created
-        match: 'action == created'
+        match: 'data.github.payload.action == created'
         action: run
         command: run
 """
@@ -1341,7 +1408,7 @@ repos:
     voting: false
     rules:
       - name: body
-        match: ['pull_request.body =~ ^Test']
+        match: ['data.github.payload.pull_request.body =~ ^Test']
         action: run
         command: run
 """
@@ -1366,8 +1433,8 @@ repos:
     rules:
       - name: body
         match:
-          - 'pull_request.body !~ no-check'
-          - 'sender.login != mallory'
+          - 'data.github.payload.pull_request.body !~ no-check'
+          - 'data.github.payload.sender.login != mallory'
         action: run
         command: run
 """
@@ -1388,13 +1455,13 @@ repos:
 def test_commands_are_rendered_with_the_event(tmp_path):
     text = """
 commands:
-  run: echo {{ event.repository.full_name }}#{{ event.pull_request.number }} by {{ event.sender.login }}
+  run: echo {{ event.data.github.payload.repository.full_name }}#{{ event.data.github.payload.pull_request.number }} by {{ event.data.github.payload.sender.login }}
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: created
-        match: ['action == created']
+        match: ['data.github.payload.action == created']
         action: run
         command: run
 """
@@ -1406,13 +1473,13 @@ repos:
 def test_the_shquote_filter_quotes_shell_metacharacters(tmp_path):
     text = """
 commands:
-  run: dci-pipeline-check -b {{ event.pull_request.head.ref | shquote }}
+  run: dci-pipeline-check -b {{ event.data.github.payload.pull_request.head.ref | shquote }}
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: opened
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         action: run
         command: run
 """
@@ -1426,13 +1493,13 @@ repos:
 def test_a_null_field_renders_as_an_empty_string(tmp_path):
     text = """
 commands:
-  run: echo [{{ event.pull_request.body }}]
+  run: echo [{{ event.data.github.payload.pull_request.body }}]
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: opened
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         action: run
         command: run
 """
@@ -1447,18 +1514,18 @@ def test_a_rule_referencing_a_missing_field_is_skipped(tmp_path, caplog):
     caplog.set_level(logging.ERROR, logger=github_stream.LOG.name)
     text = """
 commands:
-  run: echo {{ event.pull_request.title }}
+  run: echo {{ event.data.github.payload.pull_request.title }}
   other: echo other
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: broken
-        match: ['action == created']
+        match: ['data.github.payload.action == created']
         action: run
         command: run
       - name: fallback
-        match: ['action == created']
+        match: ['data.github.payload.action == created']
         action: run
         command: other
 """
@@ -1482,9 +1549,9 @@ repos:
     voting: false
     rules:
       - name: broken
-        match: ['action == created']
+        match: ['data.github.payload.action == created']
         action: comment
-        comment: "see {{ event.review.state }}"
+        comment: "see {{ event.data.github.payload.review.state }}"
 """
     engine, client, _, _ = build(tmp_path, text)
     assert engine.process(make_event(comment_payload())) == []
@@ -1502,7 +1569,7 @@ repos:
     voting: false
     rules:
       - name: broken
-        match: ['comment.body =~ {{ event.action }}([']
+        match: ['data.github.payload.comment.body =~ {{ event.data.github.payload.action }}([']
         action: run
         command: run
 """
@@ -1528,8 +1595,8 @@ repos:
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
 """
@@ -1573,7 +1640,7 @@ repos:
     voting: false
     rules:
       - name: opened
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         action: run
         command: launch
 """
@@ -1595,7 +1662,7 @@ repos:
       orgs: [dci-labs]
     rules:
       - name: opened
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         action: run
         command: launch
 """
@@ -1613,7 +1680,7 @@ repos:
     voting: false
     rules:
       - name: opened
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         auth:
           orgs: [dci-labs]
         action: run
@@ -1652,13 +1719,13 @@ repos:
     voting: false
     rules:
       - name: opened
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         auth:
           orgs: [dci-labs]
         action: run
         command: launch
       - name: catch-all
-        match: ['action == opened']
+        match: ['data.github.payload.action == opened']
         action: run
         command: launch
 """
@@ -1679,7 +1746,7 @@ repos:
       collaborator: true
     rules:
       - name: dci-rerun
-        match: ['comment.body =~ /dci-rerun']
+        match: ['data.github.payload.comment.body =~ /dci-rerun']
         auth:
           orgs: [dci-labs, redhatci]
         action: run
@@ -1786,8 +1853,8 @@ def test_no_pending_when_the_command_reported_a_success(tmp_path):
 
 def test_pending_description_can_be_configured(tmp_path):
     text = SIMPLE_CONFIG.replace(
-        '        stdin: "{{ event.pull_request.body }}"',
-        '        stdin: "{{ event.pull_request.body }}"\n'
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"',
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"\n'
         "        pending_description: queued for the lab",
     )
     engine, client, _, _ = build(tmp_path, text)
@@ -1797,9 +1864,9 @@ def test_pending_description_can_be_configured(tmp_path):
 
 def test_pending_description_is_expanded(tmp_path):
     text = SIMPLE_CONFIG.replace(
-        '        stdin: "{{ event.pull_request.body }}"',
-        '        stdin: "{{ event.pull_request.body }}"\n'
-        "        pending_description: waiting for {{ event.repository.owner.login }}",
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"',
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"\n'
+        "        pending_description: waiting for {{ event.data.github.payload.repository.owner.login }}",
     )
     engine, client, _, _ = build(tmp_path, text)
     engine.process(make_event(comment_payload(body="/dci-rerun")))
@@ -1857,8 +1924,8 @@ def test_unknown_action_from_a_command_is_ignored(tmp_path):
 
 def test_comment_of_a_run_rule_is_posted_before_the_status(tmp_path):
     text = SIMPLE_CONFIG.replace(
-        '        stdin: "{{ event.pull_request.body }}"',
-        '        stdin: "{{ event.pull_request.body }}"\n'
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"',
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"\n'
         '        comment: "launching the check"',
     )
     engine, client, _, _ = build(tmp_path, text)
@@ -1874,10 +1941,10 @@ repos:
     rules:
       - name: help
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^/dci-help'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^/dci-help'
         action: comment
-        comment: "see {{ event.pull_request.html_url }} for the details"
+        comment: "see {{ event.data.github.payload.pull_request.html_url }} for the details"
 """
     engine, client, _, _ = build(tmp_path, text)
     engine.process(make_event(comment_payload(body="/dci-help")))
@@ -1904,18 +1971,18 @@ def test_stdin_template_uses_the_description_of_a_comment_event(tmp_path):
 
 PR_BODY_CONFIG = """
 commands:
-  launch: dci-auto-launch {{ event.pull_request.html_url }}
+  launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
 repos:
   "dci-labs/grout":
     voting: false
     rules:
       - name: hints
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
 """
 
 
@@ -1931,7 +1998,7 @@ def test_stdin_template_feeds_the_exact_description_to_the_command(tmp_path):
 
 def test_launch_rule_without_stdin_does_not_receive_the_description(tmp_path):
     text = PR_BODY_CONFIG.replace(
-        '        stdin: "{{ event.pull_request.body }}"\n', ""
+        '        stdin: "{{ event.data.github.payload.pull_request.body }}"\n', ""
     )
     runner = FakeRunner()
     engine, _, _, _ = build(tmp_path, text, runner=runner, hints=("Lab",))
@@ -1953,10 +2020,10 @@ repos:
     voting: false
     rules:
       - name: hints
-        match: ['pull_request.body =~ ^TestLab:']
+        match: ['data.github.payload.pull_request.body =~ ^TestLab:']
         action: run
         command: run
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
 """
     client = FakeClient(pr_body="TestLab: ocp")
     engine, client, runner, _ = build(tmp_path, text, client=client)
@@ -1975,7 +2042,7 @@ repos:
     voting: false
     rules:
       - name: files
-        match: ['pull_request.files =~ roles/']
+        match: ['data.github.payload.pull_request.files =~ roles/']
         action: run
         command: run
 """
@@ -2004,10 +2071,10 @@ repos:
     voting: false
     rules:
       - name: hints
-        match: ['pull_request.body !~ ^Never']
+        match: ['data.github.payload.pull_request.body !~ ^Never']
         action: run
         command: run
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
 """
     client = github_stream.GitHubClient(token="", dry_run=True)
     config = github_stream.load_config(str(write_config(tmp_path, text)))
@@ -2212,7 +2279,7 @@ repos:
     voting: false
     rules:
       - name: hints
-        match: ['pull_request.body =~ ^Test({{ hints_pattern }}):']
+        match: ['data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):']
         action: run
         command: run
 """
@@ -2252,14 +2319,14 @@ def test_process_stream_reloads_the_configuration(tmp_path):
     runner = FakeRunner()
 
     def lines():
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
         path.write_text(
             'repos:\n  "dci-labs/grout":\n    voting: false\n'
             "    rules:\n      - name: help\n        action: comment\n"
             '        comment: "hello"\n',
             encoding="utf-8",
         )
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
@@ -2277,11 +2344,11 @@ def test_process_stream_survives_malformed_events_and_config(tmp_path, caplog):
 
     def lines():
         yield "this is not json"
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
         path.write_text("repos: [\n", encoding="utf-8")
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
         path.write_text("unknown: 1\n", encoding="utf-8")
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
         yield "{}"
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
@@ -2305,8 +2372,8 @@ def test_process_stream_survives_a_malformed_repository_payload(tmp_path):
             "name": "unknown",
             "owner": "not a mapping",
         }
-        yield json.dumps(payload)
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(payload)
+        yield stream_line(comment_payload(body="/dci-rerun"))
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
@@ -2320,9 +2387,9 @@ def test_process_stream_rejects_an_empty_hint_command(tmp_path, caplog):
 
     def lines():
         path.write_text("hint_command: []\n" + SIMPLE_CONFIG, encoding="utf-8")
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
         path.write_text(SIMPLE_CONFIG, encoding="utf-8")
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
 
     github_stream.process_stream(lines(), str(path), client, runner, FakeAuth())
 
@@ -2339,8 +2406,8 @@ def test_process_stream_survives_a_client_error(tmp_path, caplog):
     client = BrokenClient()
 
     def lines():
-        yield json.dumps(comment_payload(body="/dci-rerun"))
-        yield json.dumps(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
+        yield stream_line(comment_payload(body="/dci-rerun"))
 
     github_stream.process_stream(lines(), str(path), client, FakeRunner(), FakeAuth())
     assert "error while processing an event" in caplog.text
@@ -2358,8 +2425,8 @@ repos:
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
 """
@@ -2369,8 +2436,8 @@ repos:
         "\n".join(
             [
                 "garbage",
-                json.dumps(comment_payload(body="/dci-rerun")),
-                json.dumps(pr_payload(body="TestLab: ocp")),
+                stream_line(comment_payload(body="/dci-rerun")),
+                stream_line(pr_payload(body="TestLab: ocp")),
             ]
         )
         + "\n",
@@ -2453,8 +2520,8 @@ repos:
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\\s*/dci-rerun'
         action: run
         command: launch
 """
@@ -2462,7 +2529,7 @@ repos:
     client = FakeClient()
     client.dry_run = True
     github_stream.process_stream(
-        [json.dumps(comment_payload(body="/dci-rerun"))],
+        [stream_line(comment_payload(body="/dci-rerun"))],
         str(path),
         client,
         github_stream.CommandRunner(dry_run=True),
@@ -2636,7 +2703,7 @@ def test_readme_documents_the_tool():
         "DCI / DCI Job",
         "~/.config/dci-pipeline/github-stream.yml",
         "match:",
-        "{{ event.pull_request.html_url }}",
+        "{{ event.data.github.payload.pull_request.html_url }}",
         "shquote",
     ):
         assert expected in readme
@@ -2760,12 +2827,12 @@ repos:
     voting: false
     rules:
       - name: first
-        match: ['pull_request.body =~ ^Test']
+        match: ['data.github.payload.pull_request.body =~ ^Test']
         action: run
         command: launch
         continue: true
       - name: second
-        match: ['pull_request.body =~ /help']
+        match: ['data.github.payload.pull_request.body =~ /help']
         action: comment
         comment: "hello"
 """
@@ -2784,7 +2851,7 @@ def test_decision_line_per_selected_rule(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
     path = write_config(tmp_path, DECISION_CONFIG)
     github_stream.process_stream(
-        [json.dumps(pr_payload(body="TestLab: ocp\n/help"))],
+        [stream_line(pr_payload(body="TestLab: ocp\n/help"))],
         str(path),
         FakeClient(),
         FakeRunner(),
@@ -2800,7 +2867,7 @@ def test_decision_line_reports_effect_none_without_a_match(tmp_path, caplog):
     caplog.set_level(logging.DEBUG, logger=github_stream.LOG.name)
     path = write_config(tmp_path, DECISION_CONFIG)
     github_stream.process_stream(
-        [json.dumps(pr_payload(body="nothing to see"))],
+        [stream_line(pr_payload(body="nothing to see"))],
         str(path),
         FakeClient(),
         FakeRunner(),
@@ -2815,7 +2882,7 @@ def test_decision_line_reports_the_command_exit_code(tmp_path, caplog):
     caplog.set_level(logging.INFO, logger=github_stream.LOG.name)
     path = write_config(tmp_path, DECISION_CONFIG)
     github_stream.process_stream(
-        [json.dumps(pr_payload(body="TestLab: ocp"))],
+        [stream_line(pr_payload(body="TestLab: ocp"))],
         str(path),
         FakeClient(),
         FakeRunner([github_stream.CommandResult(rc=7)]),
@@ -2831,7 +2898,7 @@ def test_log_file_rotates_while_the_writer_runs(tmp_path):
     events = tmp_path / "events.jsonl"
     events.write_text(
         "\n".join(
-            json.dumps(comment_payload(body=f"hello {index}")) for index in range(50)
+            stream_line(comment_payload(body=f"hello {index}")) for index in range(50)
         )
         + "\n",
         encoding="utf-8",
@@ -2899,20 +2966,23 @@ repos:
     voting: false
     rules:
       - name: hints
-        match: ['pull_request.body =~ ^TestLab:']
+        match: ['data.github.payload.pull_request.body =~ ^TestLab:']
         command: check
 """,
     )
     runner = FakeRunner()
     github_stream.process_stream(
-        [json.dumps(pr_payload(body="private-payload-marker"))],
+        [stream_line(pr_payload(body="private-payload-marker"))],
         str(config),
         FakeClient(),
         runner,
         FakeAuth(),
     )
     assert "processing pull_request event, action=opened" in caplog.text
-    assert "rule hints not selected (pull_request.body =~ ^TestLab:)" in caplog.text
+    assert (
+        "rule hints not selected (data.github.payload.pull_request.body =~ ^TestLab:)"
+        in caplog.text
+    )
     assert "no rule selected" in caplog.text
     assert "private-payload-marker" not in caplog.text
     assert not runner.calls
