@@ -1,6 +1,6 @@
 Name:           dci-pipeline
 # to keep in sync with setup.py and Dockerfile
-Version:        0.21.0
+Version:        0.22.0
 Release:        1.VERS%{?dist}
 Summary:        CI pipeline management for DCI jobs
 License:        ASL 2.0
@@ -171,6 +171,12 @@ exit 0
 %attr(2770, dci-queue, dci-queue) /var/lib/dci-queue
 
 %changelog
+* Wed Dec 16 2026 Coding Agent <dcibot@redhat.com> 0.22.0-1
+- dci-github-stream: open the events of the DCI control server to the
+  rules (breaking configuration format change: the GitHub webhooks live
+  under data.github.payload and the repository blocks can match the
+  routing keys of the repository-less events)
+
 * Fri Dec 11 2026 Pierre Blanc <pblanc@redhat.com> 0.21.0-1
 - Make dci-queue standalone: ship dciqueue Python modules and a direct
   CLI wrapper so dci-pipeline-podman works without the dci-pipeline RPM
