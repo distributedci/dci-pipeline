@@ -42,6 +42,16 @@ comments, the pending descriptions, the standard inputs and the match
 values are Jinja templates expanded with the event: see the README for
 the grammar and the available variables and filters.
 
+The GitHub API is reached directly at https://api.github.com unless the
+GITHUB_API_URL environment variable points at another base URL, for
+going through a proxy such as dci-github-proxy: the api.github.com URLs
+carried by the events are rewritten to that base, and the credentials
+that such a proxy may embed in the URLs of its responses are stripped
+(the token travels in the Authorization header). The token is read from
+the GITHUB_TOKEN environment variable or from the GITHUB_TOKEN= line of
+~/.config/dci-pipeline/config; with dci-github-proxy it is the
+base64 of <remoteci_id>:<api_secret>.
+
 Every rule can run a shell command, post a comment on the pull request or
 simply ignore the event. A shell command is executed with bash, and a few
 helper functions are available to it:
@@ -92,6 +102,7 @@ import sys
 import tempfile
 import urllib.error
 import urllib.request
+from urllib.parse import urlparse, urlunparse
 from dataclasses import dataclass, field
 from typing import Optional
 
@@ -114,6 +125,9 @@ TOKEN_CONFIG_PATH = "~/.config/dci-pipeline/config"
 ACTIONS_ENV = "DCI_GITHUB_STREAM_ACTIONS"
 
 API_URL = "https://api.github.com"
+# the GitHub API base URL of the tool, for going through a proxy such
+# as dci-github-proxy instead of talking to GitHub directly
+API_URL_ENV = "GITHUB_API_URL"
 HTTP_TIMEOUT = 30
 DEFAULT_COMMAND_TIMEOUT = 3600
 HINT_TIMEOUT = 60
@@ -809,8 +823,28 @@ class GitHubClient:
         self.api_url = api_url
         self.timeout = timeout
 
+    def _wrap(self, url):
+        """return the URL to actually request.
+
+        The GitHub API base URL is configurable (GITHUB_API_URL) so the
+        tool can go through a proxy such as dci-github-proxy: the
+        api.github.com URLs carried by the events are rewritten to that
+        base. The credentials embedded in the URLs of the responses of
+        such a proxy are stripped: the token travels in the
+        Authorization header and never appears in the logs.
+        """
+        if not isinstance(url, str) or not url:
+            return url
+        if self.api_url != API_URL and url.startswith(API_URL):
+            url = self.api_url + url[len(API_URL) :]
+        parsed = urlparse(url)
+        if "@" in parsed.netloc:
+            url = urlunparse(parsed._replace(netloc=parsed.netloc.rsplit("@", 1)[1]))
+        return url
+
     def _request(self, method, url, payload=None):
         "perform an API request and return (status code, decoded body)"
+        url = self._wrap(url)
         if self.dry_run:
             print(f"+ {method} {url} {json.dumps(payload or {})}", file=sys.stderr)
             return 200, {}
@@ -1692,7 +1726,9 @@ def main(argv=None):
     except ConfigError as exc:
         print(exc, file=sys.stderr)
         return EXIT_CONFIG
-    client = GitHubClient(dry_run=args.dry_run)
+    client = GitHubClient(
+        dry_run=args.dry_run, api_url=os.environ.get(API_URL_ENV) or API_URL
+    )
     try:
         process_stream(
             args.infile,

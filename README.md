@@ -1274,6 +1274,33 @@ log and the stream survives.
 The GitHub token is read from the `GITHUB_TOKEN` environment variable,
 or from the `GITHUB_TOKEN=` entry of `~/.config/dci-pipeline/config`.
 
+### Going through dci-github-proxy
+
+The GitHub API is reached directly at `https://api.github.com` unless
+the `GITHUB_API_URL` environment variable points at another base URL,
+for going through
+[dci-github-proxy](https://github.com/distributedci/dci-github-proxy):
+the `api.github.com` URLs carried by the events are rewritten to that
+base, and the credentials that the proxy embeds in the URLs of its
+responses are stripped (the token travels in the `Authorization`
+header, so it never appears in the logs).
+
+```ShellSession
+$ GITHUB_API_URL=http://192.168.12.77:8080/github dci-github-stream --config ~/.config/dci-pipeline/github-stream.yml
+```
+
+With the proxy, the token is the base64 of the DCI credentials
+(`<remoteci_id>:<api_secret>`), which the proxy translates into the
+GitHub PAT of the authorized teams:
+
+```ShellSession
+$ echo "GITHUB_TOKEN=$(printf '%s' "<remoteci_id>:<api_secret>" | base64 -w0)" >> ~/.config/dci-pipeline/config
+```
+
+The organization membership checks used by the comment authorization
+need the proxy to attach its PAT to the `orgs/...` API paths and the
+PAT account to be a member of the organization.
+
 ## Link between dci-pipeline and dci-queue: @QUEUE and @RESOURCE
 
 `dci-pipeline-schedule` and `dci-pipeline-check` are the links between `dci-queue` and `dci-pipeline`. These utilities are substituting the strings `@QUEUE` and `@RESOURCE` coming from `dci-queue` in the inventory path, the configuration, and the ansible_extravars of the `dci-pipeline` job definitions. Example:
