@@ -623,6 +623,26 @@ token needs the rights to vote for this to work. If you don't want to
 have comments in Github, use the variable `GITHUB_NO_COMMENT_REPOS` as
 a regexp for the projects where you don't want to receive comments.
 
+Each PR dependency is updated on its own. A base repository matched by
+`GITHUB_NO_URL_REPOS` (i.e. cases where we do not want to publish the DCI job
+URL, but a custom message) gets the custom description and no job link. Its commit
+status description is `DCI job <first 8 characters of the job id> - <STATUS> -
+<detail>`. On success, `<detail>` is the entry of the
+`GITHUB_SUCCESS_MESSAGE` associative array for that repository name, or
+nothing when the entry is absent. On any other result, `<detail>` is
+the job `status_reason`. When that field is empty, `<detail>` is the first
+failed task in the job's `ansible.log` (`Failed at <task>`). The description
+is cut at 140 characters, the limit of a GitHub commit status. Every other
+repository in the same change keeps the standard status text and the job link.
+Define both variables in the same configuration file as the other `GITHUB_*`
+variables; for example:
+
+```bash
+GITHUB_NO_URL_REPOS="^my_repo$"
+declare -A GITHUB_SUCCESS_MESSAGE
+GITHUB_SUCCESS_MESSAGE["my_repo"]="my custom message"
+```
+
 If you use multiple Github accounts for different Github projects, you
 can use the `~/.config/dci-pipeline/config.yaml` or
 `/etc/dci-pipeline/config.yaml` files to define your specific

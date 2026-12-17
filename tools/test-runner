@@ -57,6 +57,84 @@ error() {
     exit $RET
 }
 
+# First failed Ansible task in a log. A fatal followed by "...ignoring" does
+# not count. Prints "Failed at <task>" or nothing.
+ansible_failed_task() {
+    local file="$1"
+    local task="" pending="" line
+
+    [ -r "$file" ] || return 0
+    while IFS= read -r line || [ -n "$line" ]; do
+        if [[ "$line" == *"...ignoring"* ]]; then
+            pending=
+            continue
+        fi
+        if [ -n "$pending" ]; then
+            printf 'Failed at %s' "$pending"
+            return 0
+        fi
+        if [[ "$line" =~ (^|[[:space:]|])TASK\ \[([^]]+)\] ]]; then
+            task="${BASH_REMATCH[2]}"
+            continue
+        fi
+        if [[ "$line" =~ (^|[[:space:]|])fatal:\ \[[^]]+\]:\ (FAILED|UNREACHABLE)! ]]; then
+            pending=$task
+        fi
+    done < "$file"
+    if [ -n "$pending" ]; then
+        printf 'Failed at %s' "$pending"
+    fi
+}
+
+# status_reason is empty when the agent only marks the job error. The task
+# name is then taken from ansible.log of that job, and from the pipeline
+# output when that file is already gone.
+github_failed_task_detail() {
+    local job_uuid="$1"
+    local data_dir log
+
+    data_dir=$(sed -n -r 's/^.*private_data_dir=([^[:space:]]+).*/\1/p' output | tail -1)
+    if [[ "$data_dir" == *"$job_uuid"* && -r "$data_dir/ansible.log" ]]; then
+        log="$data_dir/ansible.log"
+    elif [ -r output ]; then
+        log=output
+    else
+        return 0
+    fi
+    ansible_failed_task "$log"
+}
+
+# Commit status description for a repository matched by GITHUB_NO_URL_REPOS.
+# Success uses GITHUB_SUCCESS_MESSAGE[repo] when that entry exists. Any other
+# result uses the job status_reason, or the first failed Ansible task when
+# that field is empty. GitHub rejects a description past 140 characters, so
+# the text is cut there.
+github_status_description() {
+    local job_uuid="$1"
+    local status="$2"
+    local repo="$3"
+    local detail=""
+    local description
+
+    if [ "$status" = SUCCESS ]; then
+        detail="${GITHUB_SUCCESS_MESSAGE[$repo]:-}"
+    else
+        detail=$(dcictl --format json job-show "$job_uuid" 2>/dev/null \
+            | jq -r '.job.status_reason // empty' 2>/dev/null || true)
+        if [ -z "$detail" ]; then
+            detail=$(github_failed_task_detail "$job_uuid")
+        fi
+        detail=${detail//$'\n'/ }
+        detail=${detail//\"/\'}
+    fi
+
+    description="DCI job ${job_uuid:0:8} - ${status}"
+    if [ -n "$detail" ]; then
+        description+=" - ${detail}"
+    fi
+    printf '%s' "${description:0:140}"
+}
+
 finish() {
     echo "finish $*"
 
@@ -95,6 +173,7 @@ finish() {
         fi
 
         RESULT=
+        LAST_JOB_UUID=
         if [ ${LENGTH} -ge 1 ]; then
             for JOBID in ${JOBIDS[@]}; do
                 job_result=$(sed -n -r 's/^.*Jobdef '"${JOBID%:*}"' status=(\w+)$/\1/p' < output )
@@ -102,7 +181,8 @@ finish() {
                 if [[ -z "${job_result}" ]]; then
                     job_result=${LAST_RESULT}
                 fi
-                DCI_URL="https://www.distributed-ci.io/jobs/${JOBID##*:}/jobStates"
+                LAST_JOB_UUID=${JOBID##*:}
+                DCI_URL="https://www.distributed-ci.io/jobs/${LAST_JOB_UUID}/jobStates"
                 RESULT+="- ${job_result^^} $DCI_URL\n"
             done
         elif [ ${LENGTH} -eq 0 ]; then
@@ -112,7 +192,33 @@ finish() {
             RESULT+="- ERROR no DCI job found"
         fi
 
-        $BASEDIR/send_status "$DIR" "$STATUS" "$LAST_RESULT" $DCI_URL
+        # Each PR dependency is updated on its own.
+        # A base repository matched by GITHUB_NO_URL_REPOS (i.e. cases where we do
+        # not want to publish the DCI job URL, but a custom message) gets the custom
+        # description and no job link.
+        # The others keep LAST_RESULT and the job URL.
+        # LAST_RESULT itself stays unchanged: the alert below matches on it.
+        for json in "$DIR"/*.json; do
+            [ -f "$json" ] || continue
+            DESCRIPTION=$LAST_RESULT
+            REPO_URL=$DCI_URL
+            GH_STATE=$STATUS
+            SEND_STATUS_OPTS=(-j "$json")
+            if [ -n "$LAST_JOB_UUID" ]; then
+                BASE_REPO=$(jq -r '.base.repo.name // empty' "$json")
+                if [[ -n "$BASE_REPO" && -n "$GITHUB_NO_URL_REPOS" && "$BASE_REPO" =~ $GITHUB_NO_URL_REPOS ]]; then
+                    DESCRIPTION=$(github_status_description "$LAST_JOB_UUID" "$LAST_RESULT" "$BASE_REPO")
+                    # No DCI job URL to publish in this case
+                    REPO_URL=
+                    # Commit statuses have no cancelled state. Killed is
+                    # KILLED in the description and error on the check.
+                    if [ "$GH_STATE" = cancelled ]; then
+                        GH_STATE=error
+                    fi
+                fi
+            fi
+            $BASEDIR/send_status "${SEND_STATUS_OPTS[@]}" "$DIR" "$GH_STATE" "$DESCRIPTION" $REPO_URL
+        done
 
         if [ -z "$KILLED" ]; then
             # Send alert for unsuccessful jobs in github repos

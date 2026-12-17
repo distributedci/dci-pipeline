@@ -5,6 +5,7 @@ GITHUB_CHECK_NAME="DCI / DCI Job"
 PIPELINES_DIR="$HOME/pipelines"
 INVENTORIES_DIRS=
 declare -A SLACK_ALERT_WEBHOOKS
+declare -A GITHUB_SUCCESS_MESSAGE
 
 for p in /etc/dci-pipeline "$HOME/.config/dci-pipeline"; do
     if [ -r "$p/config" ]; then
