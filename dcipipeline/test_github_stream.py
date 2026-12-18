@@ -2173,6 +2173,39 @@ def test_client_dry_run_does_not_need_a_token(capsys):
     assert "+ POST" in capsys.readouterr().err
 
 
+def test_client_rewrites_the_api_urls_to_the_configured_base(capsys):
+    # GITHUB_API_URL points the client at a proxy such as
+    # dci-github-proxy: the api.github.com URLs carried by the events
+    # are rewritten to that base
+    base = "http://192.168.12.77:8080/github"
+    client = github_stream.GitHubClient(token="token", dry_run=True, api_url=base)
+    client.post_comment(COMMENTS_URL, "hello")
+    err = capsys.readouterr().err
+    assert f"+ POST {base}/repos/dci-labs/grout/pulls/42/comments" in err
+    assert "api.github.com" not in err
+
+
+def test_client_strips_the_credentials_embedded_by_the_proxy(capsys):
+    # the URLs of the responses of the proxy carry the DCI credentials:
+    # following them must not leak the credentials into the logs
+    client = github_stream.GitHubClient(token="token", dry_run=True)
+    url = "http://e866cfac-58d6-4298-af2a-bce9b711e13b:DCI.secret@192.168.12.77:8080/github/repos/dci-labs/grout/statuses/deadbeef"
+    client.set_status(url, "pending", "waiting for a DCI job")
+    err = capsys.readouterr().err
+    assert "e866cfac" not in err
+    assert "DCI.secret" not in err
+    assert (
+        "+ POST http://192.168.12.77:8080/github/repos/dci-labs/grout/statuses/deadbeef"
+        in err
+    )
+
+
+def test_client_leaves_the_default_api_urls_alone(capsys):
+    client = github_stream.GitHubClient(token="token", dry_run=True)
+    client.post_comment(COMMENTS_URL, "hello")
+    assert f"+ POST {COMMENTS_URL}" in capsys.readouterr().err
+
+
 def test_client_serializes_json_bodies(monkeypatch):
     payloads = []
 
