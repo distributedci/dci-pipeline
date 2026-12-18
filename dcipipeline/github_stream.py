@@ -16,24 +16,28 @@
 
 """dci-github-stream - run DCI jobs from a stream of GitHub events.
 
-The tool reads a stream of GitHub webhook payloads on its standard input,
-one JSON object per line, and applies the rules described in a YAML
-configuration file to every event. The default configuration file is
-~/.config/dci-pipeline/github-stream.yml, a per-user file so that several
-accounts on the same host can each run their own service. The --config
-option wins over the GITHUB_STREAM_CONF environment variable, which wins
-over that default.
+The tool reads the events stream of the DCI control server on its
+standard input, one JSON object per line, and applies the rules
+described in a YAML configuration file to every event. The default
+configuration file is ~/.config/dci-pipeline/github-stream.yml, a
+per-user file so that several accounts on the same host can each run
+their own service. The --config option wins over the
+GITHUB_STREAM_CONF environment variable, which wins over that default.
 
 The configuration is reloaded for every event so that the rules can be
 changed without restarting the service reading the stream. It is also
 validated once before the stream is connected: an invalid configuration
 stops the tool with a non-zero exit status.
 
-Every event kind flows through the tool: the raw payload is used as is,
-with one reserved event_name key injected from the x-github-event/event
-keys of the payload. The rules select the events they apply to with a
-list of '<path> <op> <value>' conditions on the fields of the payload,
-and an event no rule selects is simply ignored. The commands, the
+Every event of the stream is fully open to the tool: the event is the
+line of the stream as is, with one reserved event_name key injected
+(resolved from the data.github.event key of the GitHub webhooks and
+from the event routing key of the other events), so the rules select
+the events they apply to with a list of '<path> <op> <value>'
+conditions on any field of the event: the GitHub webhooks live under
+data.github.payload, the other events (the heartbeats, the dci.*
+events) expose their routing key, their timestamp and their data
+object. An event no rule selects is simply ignored. The commands, the
 comments, the pending descriptions, the standard inputs and the match
 values are Jinja templates expanded with the event: see the README for
 the grammar and the available variables and filters.
@@ -52,7 +56,7 @@ they were recorded.
 
 Example:
 
-  $ tail -F /var/log/github-stream.log | dci-github-stream --config github-stream.yml
+  $ dcictl --dci-config ~/.config/dci-pipeline/dci_credentials.yml events | dci-github-stream --config github-stream.yml
 
 Use --dry-run to print the GitHub API calls, the commands and the test
 hint discovery the tool would perform instead of executing them.
@@ -121,9 +125,12 @@ HINT_LIST_COMMAND = ("dci-auto-launch", "--list-sections")
 KIND_COMMENT = "issue_comment"
 KIND_PULL_REQUEST = "pull_request"
 
-# payload keys carrying the GitHub event name when the header is not
-# forwarded on the stream
-EVENT_NAME_KEYS = ("x-github-event", "event")
+# paths of the GitHub webhook inside the DCI events stream envelope:
+# a line of the stream carries {"event": "<routing key>", "timestamp":
+# ..., "data": {"github": {"event": ..., "delivery_id": ..., "payload":
+# {...}}}}, so every field of the stream stays open to the rules
+ENVELOPE_GITHUB_PATH = "data.github"
+PAYLOAD_PATH = "data.github.payload"
 
 ACTION_RUN = "run"
 ACTION_COMMENT = "comment"
@@ -330,22 +337,21 @@ def parse_match_string(text, where):
 
 
 def _event_name(payload):
-    """return the lowercased GitHub event name carried by the payload, if any.
+    """return the event name carried by the line of the stream, if any.
 
-    The production event stream carries payloads with no event-name key:
-    in that case fall back to the structural signature of an issue
-    comment (an issue and a comment object), so that the legacy behavior
-    of the issue comment events (synthetic pull request data, auth
-    inheritance) keeps working. An explicit event-name key always wins.
+    The GitHub webhooks of the DCI events stream carry the GitHub event
+    name (pull_request, issue_comment, ...) in data.github.event; the
+    other events of the stream (the heartbeats, the dci.* events) only
+    carry their routing key in the event key.
     """
-    for key, value in payload.items():
-        if isinstance(key, str) and key.lower() in EVENT_NAME_KEYS:
-            if isinstance(value, str):
-                return value.strip().lower()
-    if isinstance(payload.get("issue"), dict) and isinstance(
-        payload.get("comment"), dict
-    ):
-        return KIND_COMMENT
+    github = resolve_path(payload, ENVELOPE_GITHUB_PATH)
+    if isinstance(github, dict):
+        value = github.get("event")
+        if isinstance(value, str):
+            return value.strip().lower()
+    value = payload.get("event")
+    if isinstance(value, str):
+        return value.strip().lower()
     return ""
 
 
@@ -363,11 +369,12 @@ def _missing_variable(exc):
 def parse_event(line):
     """parse one line of the event stream.
 
-    Return the raw payload with one reserved event_name key injected,
-    resolved from the x-github-event/event keys of the payload and left
-    empty when the payload carries no event name. Every event kind flows
-    through: an event no rule selects is simply reported with
-    effect=none. This never raises and never stops the stream.
+    Return the event with one reserved event_name key injected,
+    resolved from the data.github.event key of the GitHub webhooks and
+    from the event routing key of the other events of the stream, and
+    left empty when the event carries no name. Every field of the event
+    stays open to the rules: an event no rule selects is simply reported
+    with effect=none. This never raises and never stops the stream.
     """
     if isinstance(line, bytes):
         line = line.decode("utf-8", errors="replace")
@@ -390,10 +397,11 @@ def parse_event(line):
 def repo_parts(event):
     """return (full_name, org, name) derived from the repository object.
 
+    The repository of a GitHub webhook lives under data.github.payload.
     The organization and the repository name fall back to the parts of
     the full name when the owner object is missing or malformed.
     """
-    repository = event.get("repository")
+    repository = resolve_path(event, f"{PAYLOAD_PATH}.repository")
     if not isinstance(repository, dict):
         repository = {}
     full_name = repository.get("full_name") or ""
@@ -412,7 +420,10 @@ def repo_parts(event):
 
 def pr_number(event):
     "return the number of the pull request (or of the issue) of the event"
-    for path in ("pull_request.number", "issue.number"):
+    for path in (
+        f"{PAYLOAD_PATH}.pull_request.number",
+        f"{PAYLOAD_PATH}.issue.number",
+    ):
         value = resolve_path(event, path)
         if value is not _MISSING and value is not None:
             return value
@@ -421,7 +432,10 @@ def pr_number(event):
 
 def comments_url(event):
     "return the URL used to comment on the pull request of the event"
-    for path in ("issue.comments_url", "pull_request.comments_url"):
+    for path in (
+        f"{PAYLOAD_PATH}.issue.comments_url",
+        f"{PAYLOAD_PATH}.pull_request.comments_url",
+    ):
         value = resolve_path(event, path)
         if isinstance(value, str) and value:
             return value
@@ -430,7 +444,7 @@ def comments_url(event):
 
 def pulls_url(event):
     "return the API URL of the pull request of the event"
-    value = resolve_path(event, "pull_request.url")
+    value = resolve_path(event, f"{PAYLOAD_PATH}.pull_request.url")
     if isinstance(value, str) and value:
         return value
     return ""
@@ -438,7 +452,15 @@ def pulls_url(event):
 
 def sender_login(event):
     "return the login of the sender of the event"
-    value = resolve_path(event, "sender.login")
+    value = resolve_path(event, f"{PAYLOAD_PATH}.sender.login")
+    if isinstance(value, str):
+        return value
+    return ""
+
+
+def event_action(event):
+    "return the action of the GitHub payload of the event, if any"
+    value = resolve_path(event, f"{PAYLOAD_PATH}.action")
     if isinstance(value, str):
         return value
     return ""
@@ -1063,22 +1085,11 @@ class _LazyPullRequest(dict):
 
 
 class LazyEvent(dict):
-    """copy of a raw event payload with lazily enriched pull request data.
+    """copy of a line of the event stream the engine works on.
 
-    The engine always works on this copy: enriching it only adds keys to
-    the copy, so the payload read from the stream is never mutated.
+    The engine always works on this copy: enriching it only adds keys
+    to the copy, so the parsed event is never mutated.
     """
-
-    def __init__(self, engine, payload):
-        super().__init__(payload)
-        self._engine = engine
-
-    def __missing__(self, key):
-        if key == "pull_request":
-            self._engine.ensure_pr_data(self)
-            if "pull_request" in self:
-                return dict.__getitem__(self, "pull_request")
-        raise KeyError(key)
 
 
 class Engine:
@@ -1098,7 +1109,7 @@ class Engine:
     def process(self, event):
         "apply the rules of the configuration to an event"
         results = []
-        event = LazyEvent(self, event)
+        event = LazyEvent(event)
         self._event = event
         self.ensure_pr_data(event)
         repo = self.find_repo(event)
@@ -1152,10 +1163,17 @@ class Engine:
         """return the first repository block matching the event.
 
         The keys of the configuration are regular expressions matched
-        against the whole <org>/<repo> name, so that "dci-labs/grout" does
-        not capture "dci-labs/grout-config".
+        against the whole <org>/<repo> name of the GitHub webhook, so
+        that "dci-labs/grout" does not capture "dci-labs/grout-config".
+        The events carrying no repository (the heartbeats, the dci.*
+        events) are matched against their routing key instead, so a
+        "dci\\..*" block selects the dci.* events.
         """
         repo_name = repo_parts(event)[0]
+        if not repo_name:
+            routing_key = event.get("event")
+            if isinstance(routing_key, str):
+                repo_name = routing_key
         for repo in self.config.repos:
             if repo.regex.fullmatch(repo_name):
                 return repo
@@ -1164,11 +1182,11 @@ class Engine:
     def labels(self, event):
         "return the label names carried by the event"
         if event.get("event_name") == KIND_COMMENT:
-            source = resolve_path(event, "issue.labels")
+            source = resolve_path(event, f"{PAYLOAD_PATH}.issue.labels")
         else:
-            source = resolve_path(event, "pull_request.labels")
+            source = resolve_path(event, f"{PAYLOAD_PATH}.pull_request.labels")
             if not isinstance(source, list):
-                source = resolve_path(event, "issue.labels")
+                source = resolve_path(event, f"{PAYLOAD_PATH}.issue.labels")
         if not isinstance(source, list):
             return ()
         return tuple(
@@ -1238,21 +1256,27 @@ class Engine:
         return self.pattern(rendered).search(item) is not None
 
     def ensure_pr_data(self, event):
-        """make event.pull_request.body and event.pull_request.files resolvable.
+        """make data.github.payload.pull_request.body and .files resolvable.
 
         For an issue_comment event, a synthetic pull_request is merged
-        from issue.pull_request (url, html_url) and issue.number, so that
-        the body and the changed files can be fetched on demand. For the
-        other events carrying a pull request, the existing object is
-        copied and enriched the same lazy way. Everything happens on the
-        copy carried by the engine: the raw payload is never mutated.
+        into the payload from issue.pull_request (url, html_url) and
+        issue.number, so that the body and the changed files can be
+        fetched on demand. For the other events carrying a pull request,
+        the existing object is copied and enriched the same lazy way.
+        The enriched payload is installed in copies of the levels of
+        the envelope held by the event the engine owns: the parsed event
+        is never mutated.
         """
         if self._pr_event is event:
             return
         self._pr_event = event
-        if "pull_request" not in event:
+        payload = resolve_path(event, PAYLOAD_PATH)
+        if not isinstance(payload, dict):
+            return
+        payload = dict(payload)
+        if "pull_request" not in payload:
             if event.get("event_name") == KIND_COMMENT:
-                issue = event.get("issue")
+                issue = payload.get("issue")
                 ref = issue.get("pull_request") if isinstance(issue, dict) else None
                 if (
                     isinstance(ref, dict)
@@ -1265,11 +1289,18 @@ class Engine:
                         pull_request["html_url"] = ref["html_url"]
                     if isinstance(issue.get("number"), int):
                         pull_request["number"] = issue["number"]
-                    event["pull_request"] = pull_request
-            return
-        pull_request = event["pull_request"]
-        if isinstance(pull_request, dict):
-            event["pull_request"] = _LazyPullRequest(self, pull_request)
+                    payload["pull_request"] = pull_request
+        else:
+            pull_request = payload["pull_request"]
+            if isinstance(pull_request, dict):
+                payload["pull_request"] = _LazyPullRequest(self, pull_request)
+        # install the enriched payload in copies of the envelope levels,
+        # so the parsed event stays untouched
+        data = dict(event["data"])
+        github = dict(data["github"])
+        github["payload"] = payload
+        data["github"] = github
+        event["data"] = data
 
     def fill_pr_field(self, pull_request, key):
         "fetch one field of the pull request of the current event, once"
@@ -1470,7 +1501,7 @@ def log_decision(event, results):
     reported once with effect=none.
     """
     repo = repo_parts(event)[0] or "-"
-    action = event.get("action") or "-"
+    action = event_action(event) or "-"
     if not results:
         LOG.debug(
             "decision: repo=%s action=%s rule=- effect=%s rc=-",
@@ -1513,7 +1544,7 @@ def process_stream(lines, config_path, client, runner, auth):
                 repo_parts(event)[0],
                 pr_number(event),
                 event.get("event_name") or "unknown",
-                event.get("action") or "-",
+                event_action(event) or "-",
             )
             config = load_config(config_path)
             engine = Engine(

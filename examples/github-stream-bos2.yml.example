@@ -20,40 +20,40 @@ auth:
     - distributedci
 
 commands:
-  launch: dci-auto-launch {{ event.pull_request.html_url }}
-  baremetal: dci-pipeline-check {{ event.pull_request.html_url }} -p baremetal grout-test
+  launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
+  baremetal: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p baremetal grout-test
 
 repos:
 
   "dci-labs/grout":
     voting: false
     commands:
-      launch: dci-auto-launch {{ event.pull_request.html_url }}
-      baremetal: dci-pipeline-check {{ event.pull_request.html_url }} -p baremetal grout-test
+      launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
+      baremetal: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p baremetal grout-test
     rules:
 
       # Trailer-only force pushes are not code changes.
       - name: grout-bot
         match:
-          - 'action == synchronize'
-          - 'sender.login =~ ^grout-bot$'
+          - 'data.github.payload.action == synchronize'
+          - 'data.github.payload.sender.login =~ ^grout-bot$'
         action: ignore
 
       # Use the Test<hint>: strings of the description when there are some.
       - name: hints
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.base.ref =~ ^(main|master)$'
-          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.base.ref =~ ^(main|master)$'
+          - 'data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
 
       # Default pipeline for the other pull requests.
       - name: default
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.base.ref =~ ^(main|master)$'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.base.ref =~ ^(main|master)$'
         action: run
         command: baremetal
 

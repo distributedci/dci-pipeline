@@ -20,7 +20,7 @@
 # The commands, the comments, the pending descriptions, the standard
 # inputs and the match values are Jinja templates expanded with the
 # event: the event payload is available as the event variable (for
-# example {{ event.pull_request.html_url }}) and the test hint names as
+# example {{ event.data.github.payload.pull_request.html_url }}) and the test hint names as
 # the hints_pattern variable. The shquote filter quotes a value for the
 # shell. @QUEUE and @RESOURCE are left untouched for dci-queue and
 # dci-pipeline-check.
@@ -34,7 +34,7 @@
 # applies to with its match conditions, a list of
 # '<path> <op> <value>' strings evaluated against the fields of the
 # event payload. A path that does not exist never matches, not even with
-# != or !~. The comment rules must gate on 'action == created' so that
+# != or !~. The comment rules must gate on 'data.github.payload.action == created' so that
 # editing or deleting a comment never launches a job.
 
 # Default authorization: a sender must be a member of one of these
@@ -55,14 +55,14 @@ commands:
   # dci-auto-launch reads the description of the pull request from its
   # stdin: every rule running it must set a stdin template, otherwise no
   # job is launched.
-  launch: dci-auto-launch {{ event.pull_request.html_url }}
+  launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
   # dci-pipeline-check does not read stdin: a rule running it must not set
   # a stdin template.
-  check: dci-pipeline-check {{ event.pull_request.html_url }} -p my-pool
+  check: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p my-pool
   no-check: |
     send_pending_msg "waiting for a DCI job"
     send_success_msg "SUCCESS"
-    send_comment "from change {{ event.pull_request.html_url }}: no check (not a code change)"
+    send_comment "from change {{ event.data.github.payload.pull_request.html_url }}: no check (not a code change)"
 
 repos:
 
@@ -74,11 +74,11 @@ repos:
     auth:
       orgs: *dci_orgs
     commands:
-      check: dci-pipeline-check {{ event.pull_request.html_url }} -p my-pool
+      check: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p my-pool
       no-check: |
         send_pending_msg "waiting for a DCI job"
         send_success_msg "SUCCESS"
-        send_comment "from change {{ event.pull_request.html_url }}: no check (not a code change)"
+        send_comment "from change {{ event.data.github.payload.pull_request.html_url }}: no check (not a code change)"
     rules:
 
       # "/dci-rerun" comment: launch the jobs described by the description
@@ -86,8 +86,8 @@ repos:
       # deleted comment from relaunching the job.
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: check
         pending_description: waiting for a DCI job
@@ -95,14 +95,14 @@ repos:
       # "recheck" or "retest" comment: launch the check again.
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
 
       # A comment from a bot is ignored.
       - name: ignore-bots
-        match: ['sender.login =~ ^dependabot$']
+        match: ['data.github.payload.sender.login =~ ^dependabot$']
         action: ignore
 
       # New or updated pull request with a Test<hint>: string: the hints
@@ -110,19 +110,19 @@ repos:
       # dci-auto-launch on its stdin, hence "command: launch".
       - name: hints
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.base.ref =~ ^(main|master)$'
-          - 'pull_request.body =~ ^Test({{ hints_pattern }}):'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.base.ref =~ ^(main|master)$'
+          - 'data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
 
       # New or updated pull request asking for no check at all. This
       # command does not read stdin, so the rule does not set it.
       - name: no-check
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.body =~ (?i)^\s*Test-Hints?:\s*no-check'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.body =~ (?i)^\s*Test-Hints?:\s*no-check'
         action: run
         command: no-check
 
@@ -132,8 +132,8 @@ repos:
     rules:
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
 
@@ -146,32 +146,32 @@ repos:
     auth:
       collaborator: true
     commands:
-      check: dci-pipeline-check {{ event.pull_request.html_url }} -p certsuite-green
+      check: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p certsuite-green
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: check
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
       # A merged pull request is checked again once it landed.
       - name: merged
         match:
-          - 'action == closed'
-          - 'pull_request.merged == true'
+          - 'data.github.payload.action == closed'
+          - 'data.github.payload.pull_request.merged == true'
         action: run
         command: check
       # Removing the dci-disable label triggers a check.
       - name: unlabeled
         match:
-          - 'action == unlabeled'
-          - 'label.name =~ ^dci-disable$'
+          - 'data.github.payload.action == unlabeled'
+          - 'data.github.payload.label.name =~ ^dci-disable$'
         action: run
         command: check
 
@@ -187,15 +187,15 @@ repos:
     rules:
       - name: preflight
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.files =~ ^(?!.*\.md$).*roles/preflight'
         action: run
         command: check
         continue: true
       - name: certsuite
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.files =~ ^(?!.*\.md$).*roles/k8s_best_practices_certsuite'
         action: run
         command: check
 
@@ -206,12 +206,12 @@ repos:
     auth:
       collaborator: true
     commands:
-      check: dci-pipeline-check {{ event.pull_request.html_url }} -p preflight-green
+      check: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p preflight-green
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
         auth:
           orgs:
             - dci-labs
@@ -220,8 +220,8 @@ repos:
         command: check
       - name: recheck
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*re(check|test)\s*$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*re(check|test)\s*$'
         action: run
         command: check
 

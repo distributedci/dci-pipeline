@@ -761,20 +761,26 @@ change. This will direct `dci-pipeline-check` to test in a specific way:
 
 ## dci-github-stream
 
-`dci-github-stream` consumes a stream of GitHub webhook payloads and
-applies the rules of a YAML configuration file to every event. It is
-meant to run next to the service receiving the webhooks, replacing a
-hand written shell loop by a tested tool with a declarative
-configuration.
+`dci-github-stream` consumes the events stream of the DCI control
+server and applies the rules of a YAML configuration file to every
+event. It is meant to run next to the stream, replacing a hand written
+shell loop by a tested tool with a declarative configuration.
 
 ```ShellSession
-$ tail -F /var/log/github-stream.log | dci-github-stream --config ~/.config/dci-pipeline/github-stream.yml
+$ dcictl --dci-config ~/.config/dci-pipeline/dci_credentials.yml events | dci-github-stream --config ~/.config/dci-pipeline/github-stream.yml
 ```
 
-The tool reads one JSON object per line on its standard input. Every
-event kind flows through: the raw payload is used as is, with one
-reserved `event_name` key injected from the `x-github-event`/`event`
-keys of the payload, and an event no rule selects is simply ignored.
+The tool reads one JSON object per line on its standard input, the
+events of the stream being fully open to the rules: the event is the
+line of the stream as is, with one reserved `event_name` key injected
+(resolved from the `data.github.event` key of the GitHub webhooks and
+from the `event` routing key of the other events). A GitHub webhook
+lives under `data.github.payload`, so its fields are addressed with
+paths like `data.github.payload.action` in the match conditions and
+`event.data.github.payload.pull_request.html_url` in the templates. The
+other events of the stream (the heartbeats, the `dci.*` events) expose
+their routing key, their timestamp and their `data` object the same
+way. An event no rule selects is simply ignored.
 The configuration is reloaded for every event, so the rules can be
 changed without restarting the tool, and a malformed event, an API
 error or a configuration file broken after the start is logged without
@@ -808,7 +814,8 @@ therefore discovers no test hint, so rules whose conditions use
 `hints_pattern` may not match the same way as in a real run. The
 description and the changed files of the pull request are also unknown
 (only the intended `+ GET` calls are printed), so the conditions on
-`event.pull_request.body` and `event.pull_request.files` match against
+`event.data.github.payload.pull_request.body` and
+`event.data.github.payload.pull_request.files` match against
 empty values. Authorization is assumed to succeed.
 The pending status is not posted (nothing was launched), it is only
 reported as an intended action in the results.
@@ -999,7 +1006,7 @@ commands:
   # dci-auto-launch parses the description of the pull request from its
   # stdin: a rule running it must set a stdin template, otherwise no job
   # is launched.
-  launch: dci-auto-launch {{ event.pull_request.html_url }}
+  launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}
   no-check: |
     send_pending_msg "waiting for a DCI job"
     send_success_msg "SUCCESS"
@@ -1012,19 +1019,19 @@ repos:
       orgs:
         - dci-labs
     commands:
-      check: dci-pipeline-check {{ event.pull_request.html_url }} -p my-pool
+      check: dci-pipeline-check {{ event.data.github.payload.pull_request.html_url }} -p my-pool
     rules:
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
         action: run
         command: launch
-        stdin: "{{ event.pull_request.body }}"
+        stdin: "{{ event.data.github.payload.pull_request.body }}"
       - name: no-check
         match:
-          - 'action =~ ^(opened|synchronize|reopened)$'
-          - 'pull_request.body =~ (?i)^\s*Test-Hints?:\s*no-check'
+          - 'data.github.payload.action =~ ^(opened|synchronize|reopened)$'
+          - 'data.github.payload.pull_request.body =~ (?i)^\s*Test-Hints?:\s*no-check'
         action: run
         command: no-check
 ```
@@ -1069,7 +1076,7 @@ Keys of a rule:
   (do nothing);
 - `command`: name of the command to run; `stdin`: optional Jinja
   template rendered with the event and given to the command on its
-  standard input, `{{ event.pull_request.body }}` to give the
+  standard input, `{{ event.data.github.payload.pull_request.body }}` to give the
   description of the pull request to the command. A rule running
   `dci-auto-launch`, which parses the description of the pull request
   from its stdin, must set it: without it, no job is launched. A rule
@@ -1097,20 +1104,20 @@ separated path into the raw payload of the event (for example
 `repository.full_name`), the operator is one of `==` (equal), `!=`
 (different), `=~` (regular expression) and `!~` (negated regular
 expression), and the value is a Jinja template. One pair of surrounding
-quotes around the value is removed, so `'action == "created"'` and
-`'action == created'` are the same condition.
+quotes around the value is removed, so `'data.github.payload.action == "created"'` and
+`'data.github.payload.action == created'` are the same condition.
 
 ```YAML
       - name: dci-rerun
         match:
-          - 'action == created'
-          - 'comment.body =~ (?i)^\s*/dci-rerun'
-          - 'sender.login !~ ^dependabot$'
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\s*/dci-rerun'
+          - 'data.github.payload.sender.login !~ ^dependabot$'
 ```
 
 The resolved value is compared through its string form: booleans,
 numbers and null use their JSON form (`true`, `42`, `null`), so
-`'pull_request.merged == true'` works. A path that does not exist in
+`'data.github.payload.pull_request.merged == true'` works. A path that does not exist in
 the payload never matches, not even with `!=` or `!~`. When the
 resolved value is a list (`pull_request.files`, `pull_request.labels`,
 ...), `==` and `=~` are true when ANY element satisfies the operator,
@@ -1121,59 +1128,61 @@ insensitive by default. Use `(?i)` and `(?-i)` to change the case
 sensitivity, and `^`/`$` to anchor them. The repository keys are the
 exception: they must match the whole `<org>/<repo>` name.
 
-A rule selecting comment events should gate on `'action == created'`:
+A rule selecting comment events should gate on `'data.github.payload.action == created'`:
 without it, editing or deleting a comment would relaunch the job, since
 every action of every event kind now flows through the tool.
 
 ### Event model and pull request enrichment
 
-The conditions and the templates see the raw payload of the event, with
-one reserved `event_name` key injected from the `x-github-event` or
-`event` key of the payload (lowercased, empty when the payload carries
-no event name). The tool does not normalize or filter the events: a
-rule selects what it applies to with its conditions.
-
-When the payload carries no event name at all, a payload with both an
-`issue` and a `comment` object is handled as an `issue_comment` event:
-the comment rules and the auth inheritance keep working on a production
-stream whose payloads do not carry the event name.
+The conditions and the templates see the event as it came from the
+stream, with one reserved `event_name` key injected (lowercased,
+resolved from the `data.github.event` key of the GitHub webhooks and
+from the `event` routing key of the other events, empty when the event
+carries no name). The tool does not normalize or filter the events: a
+rule selects what it applies to with its conditions, and every field
+of the stream is addressable, the GitHub webhooks living under
+`data.github.payload`.
 
 Two kinds of comment events deserve attention:
 
 - a PR review comment event (`pull_request_review_comment`) carries a
-  `comment` and a top level `pull_request` object but no `issue`
-  object, so it is not handled as an `issue_comment` event; a rule
-  matching on `comment.body` (a `recheck` rule, for example) also
-  selects it, but the auth inheritance does not apply. Gate such a
+  `comment` and a `pull_request` object but no `issue` object, so it is
+  not handled as an `issue_comment` event; a rule matching on
+  `data.github.payload.comment.body` (a `recheck` rule, for example)
+  also selects it, but the auth inheritance does not apply. Gate such a
   rule on `'event_name == issue_comment'` (or on the presence of
-  `issue.pull_request.url`) when it must only apply to comments on a
-  pull request;
+  `data.github.payload.issue.pull_request.url`) when it must only apply
+  to comments on a pull request;
 - a comment on a plain issue carries `issue` and `comment` objects and
   no `issue.pull_request`, so it is handled as an `issue_comment`
   event: a matched rule with an inherited `auth` can post an
   `unauthorized` comment on the issue, where the legacy tool stayed
   silent on it.
 
-The description and the changed files of the pull request are
-lazily enriched so that `event.pull_request.body` and
-`event.pull_request.files` are uniform across the event kinds: for an
-`issue_comment` event, a synthetic `event.pull_request` is merged from
-`issue.pull_request` (url, html_url) and `issue.number`, and the body
-and the files are fetched from the GitHub API the first time a
-condition or a template references them, once per event. For the events
-that already carry a `pull_request` object (pull_request events, review
-comments, ...), the existing body is used as is and only the files are
-fetched on demand. The raw payload read from the stream is never
-mutated. In `--dry-run` mode the fetches are only printed, the body and
-the files resolve to empty values.
+The description and the changed files of the pull request are lazily
+enriched so that
+`event.data.github.payload.pull_request.body` and
+`event.data.github.payload.pull_request.files` are uniform across the
+event kinds: for an `issue_comment` event, a synthetic `pull_request`
+is merged into the payload from `issue.pull_request` (url, html_url)
+and `issue.number`, and the body and the files are fetched from the
+GitHub API the first time a condition or a template references them,
+once per event. For the events that already carry a `pull_request`
+object (pull_request events, review comments, ...), the existing body
+is used as is and only the files are fetched on demand. The parsed
+event read from the stream is never mutated. In `--dry-run` mode the
+fetches are only printed, the body and the files resolve to empty
+values.
 
 ### Rule order
 
 For an event, the tool finds the first repository block matching the
-`<org>/<repo>` name, checks its `skip` flag and its `skip_labels`, and
-then evaluates the rules in order. The first rule whose conditions
-match is applied and the evaluation stops, unless the rule sets
-`continue: true`.
+`<org>/<repo>` name of the GitHub webhook, or matching the `event`
+routing key of the events carrying no repository (the heartbeats, the
+`dci.*` events), so a `"dci\\..*"` block selects the `dci.*` events. It
+then checks the `skip` flag and its `skip_labels`, and evaluates the
+rules in order. The first rule whose conditions match is applied and
+the evaluation stops, unless the rule sets `continue: true`.
 
 ### Authorization
 
@@ -1187,7 +1196,7 @@ one sharing the same `auth` block. When the sender of a comment is not
 allowed, a single comment is posted
 (`<sender> unauthorized to call <rule name>`) and nothing else is
 dispatched for the event, not even a later rule. Use an
-`'action == created'` condition to keep an edited or deleted comment
+`'data.github.payload.action == created'` condition to keep an edited or deleted comment
 from dispatching anything.
 
 The events that are not `issue_comment` events are authorized
@@ -1225,17 +1234,19 @@ The commands, the comments, the pending descriptions, the standard
 inputs and the match values are Jinja templates expanded with the
 event. Two variables are available:
 
-- `event`: the raw payload of the event, with the reserved `event_name`
-  key and the lazily enriched `event.pull_request.body` and
-  `event.pull_request.files` (see the event model above), for example
-  `{{ event.pull_request.html_url }}`,
-  `{{ event.repository.full_name }}`,
-  `{{ event.pull_request.head.sha }}` or
-  `{{ event.sender.login }}`;
+- `event`: the event as it came from the stream, with the reserved
+  `event_name` key and the lazily enriched
+  `event.data.github.payload.pull_request.body` and
+  `event.data.github.payload.pull_request.files` (see the event model
+  above), for example
+  `{{ event.data.github.payload.pull_request.html_url }}`,
+  `{{ event.data.github.payload.repository.full_name }}`,
+  `{{ event.data.github.payload.pull_request.head.sha }}` or
+  `{{ event.data.github.payload.sender.login }}`;
 - `hints_pattern`: a regular expression fragment matching one of the
   test hint names returned by `hint_command`, optionally followed by a
   `+<attr>=<value>` specification, for use inside a regular expression
-  condition: `'pull_request.body =~ ^Test({{ hints_pattern }}):'`.
+  condition: `'data.github.payload.pull_request.body =~ ^Test({{ hints_pattern }}):'`.
 
 One filter is available: `shquote` (shlex.quote), to quote a value that
 can contain shell metacharacters in a command — a git branch name can
@@ -1243,7 +1254,7 @@ contain `$`, backticks or parentheses:
 
 ```YAML
 commands:
-  check: dci-pipeline-check -b {{ event.pull_request.head.ref | shquote }}
+  check: dci-pipeline-check -b {{ event.data.github.payload.pull_request.head.ref | shquote }}
 ```
 
 A JSON null renders as an empty string. `@QUEUE` and `@RESOURCE` are
@@ -1256,9 +1267,9 @@ loaded: a syntax error, or a reference to a variable other than `event`
 and `hints_pattern`, stops the tool before the stream is connected
 (`--check-config` reports it too). At event time, a template
 referencing a field the event does not carry (for example
-`event.pull_request.html_url` on an event without a pull request)
-raises a render error: the rule is skipped with an error log and the
-stream survives.
+`event.data.github.payload.pull_request.html_url` on an event without a
+pull request) raises a render error: the rule is skipped with an error
+log and the stream survives.
 
 The GitHub token is read from the `GITHUB_TOKEN` environment variable,
 or from the `GITHUB_TOKEN=` entry of `~/.config/dci-pipeline/config`.
