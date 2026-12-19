@@ -16,7 +16,7 @@
 
 set -e
 
-TOPDIR=$(cd $(dirname $0); pwd)
+TOPDIR=$(cd "$(dirname "$0")"; pwd)
 
 # Determine where the hook files are located
 if [ -d "$TOPDIR/../hooks" ]; then
@@ -50,12 +50,16 @@ fi
 TARGET_DIR="${1:-.}"
 
 # Validate target is a git repository
-TOPLEVEL=$(git -C "$TARGET_DIR" rev-parse --show-toplevel 2>/dev/null) || {
+git -C "$TARGET_DIR" rev-parse --show-toplevel >/dev/null 2>&1 || {
     echo "Error: $TARGET_DIR is not a git repository" 1>&2
     exit 1
 }
 
-DEST="$TOPLEVEL/.git/hooks"
+DEST=$(git -C "$TARGET_DIR" rev-parse --git-path hooks)
+case "$DEST" in
+    /*) ;;
+    *) DEST="$TARGET_DIR/$DEST" ;;
+esac
 
 # Validate source hooks directory exists
 if [ ! -d "$HOOKSDIR" ]; then

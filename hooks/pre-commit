@@ -2,6 +2,9 @@
 
 set -e
 
+GL_PASSED="$(git rev-parse --absolute-git-dir)/.gitleaks_passed"
+rm -f "$GL_PASSED"
+
 # Exit when gitleaks is not installed
 if ! command -v gitleaks &> /dev/null; then
     echo "gitleaks is not installed. Aborting..." >&2
@@ -12,6 +15,6 @@ fi
 gitleaks git --pre-commit --staged --no-banner --no-color --log-level error --verbose
 
 # Signal success so the commit-msg hook generates the signature
-gitleaks version > .git/.gitleaks_passed
+gitleaks version > "$GL_PASSED"
 
 exit 0
