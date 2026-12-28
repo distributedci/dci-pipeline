@@ -13,11 +13,14 @@
 # WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied. See the
 # License for the specific language governing permissions and limitations
 
+import argparse
+import importlib
 import inspect
 import io
 import json
 import multiprocessing
 import os
+import pkgutil
 import re
 import shlex
 import shutil
@@ -29,6 +32,7 @@ import uuid
 from contextlib import redirect_stderr, redirect_stdout
 from unittest.mock import patch
 
+import dciqueue
 from dciqueue import (
     assignment,
     attrs,
@@ -58,6 +62,94 @@ class TestQueue(unittest.TestCase):
     def tearDown(self):
         if self.queue_dir:
             shutil.rmtree(self.queue_dir)
+
+    def test_completion_exposes_every_subcommand_flag(self):
+        parser = argparse.ArgumentParser()
+        subparsers = parser.add_subparsers()
+        for _, name, _ in pkgutil.iter_modules(dciqueue.__path__):
+            if name.endswith("_cmd"):
+                importlib.import_module("dciqueue." + name).register_command(subparsers)
+
+        completion = os.path.join(
+            os.path.dirname(__file__), "dci-queue.bash_completion"
+        )
+        script = (
+            'source "$1"; COMP_WORDS=(dci-queue "$2" -); '
+            'COMP_CWORD=2; _dci_queue; printf "%s\\n" "${COMPREPLY[@]}"'
+        )
+        for verb, command_parser in subparsers.choices.items():
+            with self.subTest(verb=verb):
+                result = subprocess.run(
+                    ["bash", "-c", script, "bash", completion, verb],
+                    check=True,
+                    capture_output=True,
+                    text=True,
+                )
+                expected = {
+                    flag
+                    for action in command_parser._actions
+                    for flag in action.option_strings
+                }
+                self.assertEqual(set(result.stdout.splitlines()), expected)
+
+    def test_remove_pool_completion_after_no_uninstall(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "spokes"]), 0)
+        completion = os.path.join(
+            os.path.dirname(__file__), "dci-queue.bash_completion"
+        )
+        script = (
+            'source "$1"; COMP_WORDS=(dci-queue remove-pool -n ""); '
+            'COMP_CWORD=3; _dci_queue; printf "%s\\n" "${COMPREPLY[@]}"'
+        )
+        result = subprocess.run(
+            ["bash", "-c", script, "bash", completion],
+            check=True,
+            capture_output=True,
+            text=True,
+        )
+        self.assertEqual(result.stdout.splitlines(), ["spokes"])
+
+    def test_attribute_completion_includes_removed_resources(self):
+        self.assertEqual(main.main(["dci-queue", "add-pool", "-n", "spokes"]), 0)
+        for resource in ("sno1", "sno2"):
+            self.assertEqual(
+                main.main(["dci-queue", "add-resource", "spokes", resource]), 0
+            )
+            self.assertEqual(
+                main.main(
+                    ["dci-queue", "set-attr", "spokes", resource, "installed=false"]
+                ),
+                0,
+            )
+
+            self.assertEqual(
+                main.main(
+                    ["dci-queue", "remove-resource", "spokes", resource, "debugging"]
+                ),
+                0,
+            )
+
+        self.assertEqual(main.main(["dci-queue", "add-resource", "spokes", "sno3"]), 0)
+        self.assertEqual(
+            main.main(["dci-queue", "set-attr", "spokes", "sno3", "installed=true"]),
+            0,
+        )
+
+        completion = os.path.join(
+            os.path.dirname(__file__), "dci-queue.bash_completion"
+        )
+        for verb in ("show-attr", "set-attr"):
+            script = (
+                'source "$1"; COMP_WORDS=(dci-queue "$2" spokes ""); '
+                'COMP_CWORD=3; _dci_queue; printf "%s\\n" "${COMPREPLY[@]}"'
+            )
+            result = subprocess.run(
+                ["bash", "-c", script, "bash", completion, verb],
+                check=True,
+                capture_output=True,
+                text=True,
+            )
+            self.assertEqual(result.stdout.splitlines(), ["sno1", "sno2", "sno3"])
 
     def call(self, arg, stdout=None, stderr=None, *args, **kwargs):
         self.arg = arg
