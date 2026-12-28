@@ -175,8 +175,10 @@ repos:
         action: run
         command: check
 
-  # A repository where the changed files select the jobs to run. Both rules
-  # are evaluated because of "continue: true". The file conditions use one
+  # A repository where the changed files select the jobs to run. The top
+  # level auth applies: only the members of the DCI organizations start
+  # a job. Both rules are evaluated because of "continue: true". The
+  # file conditions use one
   # combined regular expression per rule: the legacy engine dispatched a
   # pull request when at least one non-ignored file matched file_match, so
   # a PR mixing matching code with a markdown file still dispatched. The

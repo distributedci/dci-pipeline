@@ -1063,8 +1063,8 @@ Keys of a repository:
 - `skip`: ignore every event of the repository;
 - `skip_labels`: ignore the pull requests carrying one of these labels;
 - `voting`: post the `DCI / DCI Job` commit statuses (default: `true`);
-- `auth`: authorization of the senders of the comment events, overriding
-  the top level one;
+- `auth`: authorization of the senders of the events of the repository,
+  overriding the top level one;
 - `pending_description`: description of the pending status;
 - `commands`: commands of the repository, merged with the top level ones;
 - `rules`: the rules of the repository.
@@ -1086,10 +1086,11 @@ Keys of a rule:
   command for the `run` action;
 - `continue`: keep evaluating the next rules when the rule matched
   (default: `false`);
-- `auth`: authorization of the senders of the comments matched by the
+- `auth`: authorization of the senders of the events matched by the
   rule, which the rule inherits from the repository and then from the
-  top level `auth` unless it defines its own; an event that is not an
-  `issue_comment` is only checked against the `auth` of the rule itself;
+  top level `auth` unless it defines its own. An explicit empty
+  `auth: {}` opts out: the rule then applies to every sender, including
+  the events carrying no login;
 - `match`: optional list of conditions, all of them must match (see
   below). A rule without `match` applies to every event of the
   repository;
@@ -1149,8 +1150,9 @@ Two kinds of comment events deserve attention:
   `comment` and a `pull_request` object but no `issue` object, so it is
   not handled as an `issue_comment` event; a rule matching on
   `data.github.payload.comment.body` (a `recheck` rule, for example)
-  also selects it, but the auth inheritance does not apply. Gate such a
-  rule on `'event_name == issue_comment'` (or on the presence of
+  also selects it, and it is authorized like any other non-comment
+  event: the inherited `auth` applies and a refusal stays silent. Gate
+  such a rule on `'event_name == issue_comment'` (or on the presence of
   `data.github.payload.issue.pull_request.url`) when it must only apply
   to comments on a pull request;
 - a comment on a plain issue carries `issue` and `comment` objects and
@@ -1186,27 +1188,35 @@ the evaluation stops, unless the rule sets `continue: true`.
 
 ### Authorization
 
-A rule that runs a command or posts a comment because of a comment on a
-pull request can require the sender to be a member of an organization
-(`auth.orgs`) or a collaborator of the repository
-(`auth.collaborator: true`). The authorization is resolved with the
-GitHub API and cached; the cache is keyed on the repository and on the
-sender, so a collaborator of one repository is never trusted on another
-one sharing the same `auth` block. When the sender of a comment is not
-allowed, a single comment is posted
-(`<sender> unauthorized to call <rule name>`) and nothing else is
-dispatched for the event, not even a later rule. Use an
+A rule that runs a command or posts a comment can require the sender to
+be a member of an organization (`auth.orgs`) or a collaborator of the
+repository (`auth.collaborator: true`). The `auth` specification of a
+rule is inherited from the repository and then from the top level
+`auth` when the rule does not define its own, **for every event kind**:
+enabling the authorization on a repository or at the top level filters
+the pull request events too, not only the comments. An event carrying
+no sender login is denied by an active specification, and a rule can
+opt out with an explicit empty `auth: {}`, which lets every sender
+through.
+
+The authorization is resolved with the GitHub API and cached for one
+hour; the cache is keyed on the repository and on the sender, so a
+collaborator of one repository is never trusted on another one sharing
+the same `auth` block, and a membership revoked on GitHub stops being
+honored when the cache entry expires.
+
+When the sender of a comment on a pull request is not allowed, a single
+comment is posted (`<sender> unauthorized to call <rule name>`) and
+nothing else is dispatched for the event, not even a later rule. Use an
 `'data.github.payload.action == created'` condition to keep an edited or deleted comment
 from dispatching anything.
 
-The events that are not `issue_comment` events are authorized
-differently: the repository and the top level `auth` are not inherited,
-only an explicit `auth` on the rule applies, so enabling the
-authorization on a repository never filters their events. Such an event
-refused by the `auth` of a
-rule is treated as a rule that does not apply: nothing is posted, no
-status is set, and the next rule is evaluated, down to a catch-all rule
-without `auth` if the repository defines one.
+The other events are refused silently: an event that is not an
+`issue_comment` denied by the `auth` is treated as a rule that does not
+apply — nothing is posted, no status is set, and the next rule is
+evaluated. Note that a catch-all rule without its own `auth` inherits
+the repository and top level `auth` like any other rule; only an
+explicit `auth: {}` makes it really public.
 
 ### Commit statuses
 
@@ -1297,9 +1307,12 @@ GitHub PAT of the authorized teams:
 $ echo "GITHUB_TOKEN=$(printf '%s' "<remoteci_id>:<api_secret>" | base64 -w0)" >> ~/.config/dci-pipeline/config
 ```
 
-The organization membership checks used by the comment authorization
-need the proxy to attach its PAT to the `orgs/...` API paths and the
-PAT account to be a member of the organization.
+The organization membership checks used by the authorization need the
+proxy to attach its PAT to the `orgs/...` API paths and the PAT account
+to be a member of the organization. The check only sees the public
+members of the organization: make the accounts of the authorized teams
+publicize their membership, or rely on `auth.collaborator: true`
+instead.
 
 ## Link between dci-pipeline and dci-queue: @QUEUE and @RESOURCE
 

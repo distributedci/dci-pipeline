@@ -106,8 +106,9 @@ repos:
         command: preflight
 
   # The Ansible collection: the roles touched by the pull request select
-  # the job to run. Both rules are evaluated because of "continue: true",
-  # and the markdown files exclude the pull request.
+  # the job to run. The top level auth applies: only the members of the
+  # DCI organizations start a job. Both rules are evaluated because of
+  # "continue: true", and the markdown files exclude the pull request.
   "redhatci/ansible-collection-redhatci-ocp":
     voting: false
     rules:
