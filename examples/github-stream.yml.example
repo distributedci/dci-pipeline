@@ -38,14 +38,14 @@
 # editing or deleting a comment never launches a job.
 
 # Default authorization: a sender is authorized as a collaborator of the
-# repository of the event, as a collaborator of one of the extra "repos",
-# or as a member of one of these organizations — any match allows the
-# sender. The collaborator check sees the private members of the owning
+# repository of the event (checked by default: "collaborator: false"
+# disables it), as a collaborator of one of the extra "repos", or as a
+# member of one of these organizations — any match allows the sender.
+# The collaborator check sees the private members of the owning
 # organization but needs the token to have push access to the repository
 # being checked: keep the organizations for the repositories where it
 # does not.
 auth:
-  collaborator: true
   orgs: &dci_orgs
     - dci-labs
     - distributedci

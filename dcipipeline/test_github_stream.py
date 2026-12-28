@@ -1801,6 +1801,7 @@ repos:
         match: ['data.github.payload.comment.body =~ /dci-rerun']
         auth:
           orgs: [dci-labs, redhatci]
+          collaborator: false
         action: run
         command: launch
 """
@@ -1809,6 +1810,49 @@ repos:
     spec = auth.requests[0][0]
     assert spec.orgs == ("dci-labs", "redhatci")
     assert spec.collaborator is False
+
+
+def test_collaborator_check_is_on_by_default(tmp_path):
+    text = """
+auth:
+  orgs: [dci-labs]
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    config = github_stream.load_config(str(write_config(tmp_path, text)))
+    assert config.auth.orgs == ("dci-labs",)
+    # a non-empty specification checks the collaborators of the
+    # repository of the event without asking for it
+    assert config.auth.collaborator is True
+
+
+def test_collaborator_false_restricts_the_specification_to_the_orgs(tmp_path):
+    text = """
+auth:
+  orgs: [dci-labs]
+  collaborator: false
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    config = github_stream.load_config(str(write_config(tmp_path, text)))
+    assert config.auth.orgs == ("dci-labs",)
+    assert config.auth.collaborator is False
 
 
 def test_auth_resolver_uses_orgs_and_caches(tmp_path):

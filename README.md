@@ -1190,14 +1190,15 @@ the evaluation stops, unless the rule sets `continue: true`.
 
 A rule that runs a command or posts a comment can require the sender to
 pass any of the checks of an `auth` specification: collaborator of the
-repository of the event (`auth.collaborator: true`), collaborator of
-extra repositories (`auth.repos`, a list of `<org>/<repo>` names), or
-member of an organization (`auth.orgs`). The recommended default
-combines the repository and the organization checks:
+repository of the event (on by default, `auth.collaborator: false`
+disables it), collaborator of extra repositories (`auth.repos`, a list
+of `<org>/<repo>` names), or member of an organization (`auth.orgs`).
+Any non-empty specification checks the collaborators of the repository
+of the event unless asked not to, so listing the organizations is all
+it takes to combine the repository and the organization checks:
 
 ```YAML
 auth:
-  collaborator: true
   orgs:
     - dci-labs
     - distributedci
@@ -1334,9 +1335,9 @@ The organization membership checks used by the authorization need the
 proxy to attach its PAT to the `orgs/...` API paths and the PAT account
 to be a member of the organization. The check only sees the public
 members of the organization: make the accounts of the authorized teams
-publicize their membership, or rely on `auth.collaborator: true`, which
-sees the private members as well but needs the PAT to have push access
-to the repository being checked.
+publicize their membership, or rely on the collaborator check (on by
+default), which sees the private members as well but needs the PAT to
+have push access to the repository being checked.
 
 ## Link between dci-pipeline and dci-queue: @QUEUE and @RESOURCE
 

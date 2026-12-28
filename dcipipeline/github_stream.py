@@ -586,6 +586,10 @@ def _load_auth(value, where):
         return None
     if not isinstance(value, dict):
         raise ConfigError(f"{where}: expected a mapping with orgs/collaborator/repos")
+    if not value:
+        # An explicitly empty specification (auth: {}) is the public
+        # opt-out: every check is disabled.
+        return AuthSpec()
     _check_keys(value, AUTH_KEYS, where)
     orgs = _as_str_list(value.get("orgs", ()), f"{where}: orgs")
     repos = _as_str_list(value.get("repos", ()), f"{where}: repos")
@@ -594,7 +598,10 @@ def _load_auth(value, where):
             raise ConfigError(
                 f"{where}: repos: expected <org>/<repo> names, got '{full_name}'"
             )
-    collaborator = _as_bool(value.get("collaborator", False), f"{where}: collaborator")
+    # Any other specification checks the collaborators of the repository
+    # of the event by default: "collaborator: false" restricts it to the
+    # extra repositories and the organizations.
+    collaborator = _as_bool(value.get("collaborator", True), f"{where}: collaborator")
     return AuthSpec(orgs=orgs, repos=repos, collaborator=collaborator)
 
 

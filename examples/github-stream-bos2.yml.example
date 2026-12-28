@@ -15,12 +15,12 @@
 # matching the description of a pull request event.
 
 # Authorization of the senders: a collaborator of the repository of the
-# event or a member of one of these organizations — any match allows the
-# sender. The collaborator check needs the token to have push access to
-# the repository: on a repository where it does not have it the check
+# event (checked by default: "collaborator: false" disables it) or a
+# member of one of these organizations — any match allows the sender.
+# The collaborator check needs the token to have push access to the
+# repository: on a repository where it does not have it the check
 # fails closed and the organization membership decides.
 auth:
-  collaborator: true
   orgs:
     - dci-labs
     - distributedci
