@@ -179,7 +179,7 @@ REFUSAL_FORMAT = "{sender} unauthorized to call {command}"
 REFUSAL_NO_SENDER_FORMAT = "unauthorized to call {command}: no login found"
 
 TOP_LEVEL_KEYS = ("auth", "commands", "hint_command", "repos")
-AUTH_KEYS = ("orgs", "collaborator")
+AUTH_KEYS = ("orgs", "collaborator", "repos")
 REPO_KEYS = (
     "auth",
     "commands",
@@ -496,12 +496,13 @@ class AuthSpec:
     "how the sender of an event is authorized"
 
     orgs: tuple = ()
+    repos: tuple = ()
     collaborator: bool = False
 
     @property
     def active(self):
         "return True if the specification restricts anything"
-        return bool(self.orgs) or self.collaborator
+        return bool(self.orgs) or bool(self.repos) or self.collaborator
 
 
 @dataclass
@@ -584,11 +585,17 @@ def _load_auth(value, where):
     if value is None:
         return None
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}: expected a mapping with orgs/collaborator")
+        raise ConfigError(f"{where}: expected a mapping with orgs/collaborator/repos")
     _check_keys(value, AUTH_KEYS, where)
     orgs = _as_str_list(value.get("orgs", ()), f"{where}: orgs")
+    repos = _as_str_list(value.get("repos", ()), f"{where}: repos")
+    for full_name in repos:
+        if "/" not in full_name:
+            raise ConfigError(
+                f"{where}: repos: expected <org>/<repo> names, got '{full_name}'"
+            )
     collaborator = _as_bool(value.get("collaborator", False), f"{where}: collaborator")
-    return AuthSpec(orgs=orgs, collaborator=collaborator)
+    return AuthSpec(orgs=orgs, repos=repos, collaborator=collaborator)
 
 
 def _load_commands(value, where):
@@ -970,9 +977,22 @@ class AuthResolver:
             LOG.info("dry-run: assuming %s is allowed", sender)
             result = True
         else:
+            # A sender matching ANY of the checks of the specification is
+            # authorized: collaborator of the repository of the event
+            # when "collaborator" is set, collaborator of one of the
+            # extra "repos", member of one of the "orgs". The
+            # collaborator check of an upstream repository the token has
+            # no push access to fails closed, leaving the organization
+            # membership to decide.
             result = False
             if spec.collaborator and self.client.is_collaborator(org, repo, sender):
                 result = True
+            if not result:
+                for full_name in spec.repos:
+                    extra_org, extra_repo = full_name.split("/", 1)
+                    if self.client.is_collaborator(extra_org, extra_repo, sender):
+                        result = True
+                        break
             if not result:
                 for organization in spec.orgs:
                     if self.client.is_org_member(organization, sender):

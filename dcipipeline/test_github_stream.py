@@ -1848,6 +1848,49 @@ def test_auth_resolver_collaborator():
     assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
 
 
+def test_auth_resolver_combined_collaborator_and_orgs():
+    client = FakeClient(
+        member_orgs=(("dci-labs", "bob"),),
+        collaborators=(("dci-labs", "grout", "carol"),),
+    )
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(collaborator=True, orgs=("dci-labs",))
+    # collaborator of the repository of the event
+    assert resolver.allowed(spec, "dci-labs", "grout", "carol") is True
+    # member of one of the organizations
+    assert resolver.allowed(spec, "dci-labs", "grout", "bob") is True
+    # neither
+    assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
+
+
+def test_auth_resolver_extra_repos():
+    client = FakeClient(collaborators=(("dci-labs", "grout", "alice"),))
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(repos=("dci-labs/grout",))
+    # the event is on another repository: the collaborator of the extra
+    # repository is authorized anyway
+    assert resolver.allowed(spec, "dci-labs", "vcp-config", "alice") is True
+    assert resolver.allowed(spec, "dci-labs", "vcp-config", "mallory") is False
+
+
+def test_auth_rejects_a_repo_without_organization(tmp_path):
+    text = """
+auth:
+  repos: [grout]
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    with pytest.raises(github_stream.ConfigError):
+        github_stream.load_config(str(write_config(tmp_path, text)))
+
+
 def test_auth_resolver_does_not_share_the_cache_between_repositories():
     client = FakeClient(collaborators=(("dci-labs", "grout", "alice"),))
     resolver = github_stream.AuthResolver(client)

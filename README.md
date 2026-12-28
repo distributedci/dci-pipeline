@@ -1189,15 +1189,38 @@ the evaluation stops, unless the rule sets `continue: true`.
 ### Authorization
 
 A rule that runs a command or posts a comment can require the sender to
-be a member of an organization (`auth.orgs`) or a collaborator of the
-repository (`auth.collaborator: true`). The `auth` specification of a
-rule is inherited from the repository and then from the top level
-`auth` when the rule does not define its own, **for every event kind**:
-enabling the authorization on a repository or at the top level filters
-the pull request events too, not only the comments. An event carrying
-no sender login is denied by an active specification, and a rule can
-opt out with an explicit empty `auth: {}`, which lets every sender
-through.
+pass any of the checks of an `auth` specification: collaborator of the
+repository of the event (`auth.collaborator: true`), collaborator of
+extra repositories (`auth.repos`, a list of `<org>/<repo>` names), or
+member of an organization (`auth.orgs`). The recommended default
+combines the repository and the organization checks:
+
+```YAML
+auth:
+  collaborator: true
+  orgs:
+    - dci-labs
+    - distributedci
+```
+
+The collaborator check is the strongest one: it sees the private
+members of the owning organization (they get an access to every
+repository through its default permissions), the members of its teams
+and the outside collaborators of the repository, where the organization
+membership check only sees the public members of the configured
+organizations. It however requires the token to have push access to the
+repository being checked: on a repository owned by an upstream project
+where the token only has pull access the check fails closed and the
+organization membership decides, so keep both keys in the
+specifications covering such repositories.
+
+The `auth` specification of a rule is inherited from the repository and
+then from the top level `auth` when the rule does not define its own,
+**for every event kind**: enabling the authorization on a repository or
+at the top level filters the pull request events too, not only the
+comments. An event carrying no sender login is denied by an active
+specification, and a rule can opt out with an explicit empty `auth: {}`,
+which lets every sender through.
 
 The authorization is resolved with the GitHub API and cached for one
 hour; the cache is keyed on the repository and on the sender, so a
@@ -1311,8 +1334,9 @@ The organization membership checks used by the authorization need the
 proxy to attach its PAT to the `orgs/...` API paths and the PAT account
 to be a member of the organization. The check only sees the public
 members of the organization: make the accounts of the authorized teams
-publicize their membership, or rely on `auth.collaborator: true`
-instead.
+publicize their membership, or rely on `auth.collaborator: true`, which
+sees the private members as well but needs the PAT to have push access
+to the repository being checked.
 
 ## Link between dci-pipeline and dci-queue: @QUEUE and @RESOURCE
 
