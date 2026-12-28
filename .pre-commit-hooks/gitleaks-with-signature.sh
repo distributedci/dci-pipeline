@@ -12,13 +12,31 @@ if ! command -v gitleaks &> /dev/null; then
     exit 0
 fi
 
-# Install a copy so the shared hook survives removal of this worktree
+# Install the commit-msg hook as a copy, unlike tools/dci-install-git-hooks
+# which symlinks its hooks: the hooks directory is shared between worktrees
+# and a symlink would dangle once this worktree is removed, while a copy
+# keeps working. --git-path hooks honors a configured core.hooksPath, so the
+# copy lands where git looks for hooks.
 repo_root=$(git rev-parse --show-toplevel)
 hooks_dir=$(git rev-parse --git-path hooks)
+commit_msg="$hooks_dir/commit-msg"
+source_commit_msg="$repo_root/.pre-commit-hooks/append-gitleaks-signature.sh"
 
-if [[ ! -e "$hooks_dir/commit-msg" && ! -L "$hooks_dir/commit-msg" ]]; then
-    mkdir -p "$hooks_dir"
-    cp "$repo_root/.pre-commit-hooks/append-gitleaks-signature.sh" "$hooks_dir/commit-msg"
+# Replace a broken symlink left by an older install pointing into a
+# removed worktree
+if [[ -L "$commit_msg" && ! -e "$commit_msg" ]]; then
+    rm -f "$commit_msg"
+fi
+
+if [[ ! -e "$commit_msg" ]]; then
+    if [[ ! -f "$source_commit_msg" ]]; then
+        # Only warn when this file is vendored without its companion, so a
+        # missing commit-msg hook does not block the commit
+        echo "Warning: $source_commit_msg not found, commit messages will not be signed" >&2
+    else
+        mkdir -p "$hooks_dir"
+        cp "$source_commit_msg" "$commit_msg"
+    fi
 fi
 
 # Run gitleaks to detect hardcoded secrets

@@ -55,6 +55,8 @@ git -C "$TARGET_DIR" rev-parse --show-toplevel >/dev/null 2>&1 || {
     exit 1
 }
 
+# --git-path hooks honors a configured core.hooksPath (since git 2.10), so
+# the hooks are installed where git looks for them
 DEST=$(git -C "$TARGET_DIR" rev-parse --git-path hooks)
 case "$DEST" in
     /*) ;;
@@ -74,6 +76,12 @@ INSTALLED=0
 SKIPPED=0
 
 for hook in $HOOKS; do
+    # Replace a broken symlink left by an older install pointing into a
+    # removed worktree: ln -s would otherwise fail on the existing path
+    if [ -L "$DEST/$hook" ] && [ ! -e "$DEST/$hook" ]; then
+        echo "Replacing broken symlink $hook: $DEST/$hook"
+        rm -f "$DEST/$hook"
+    fi
     if [ -e "$DEST/$hook" ]; then
         echo "Skipping $hook: $DEST/$hook already exists"
         SKIPPED=$((SKIPPED + 1))

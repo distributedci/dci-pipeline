@@ -2055,7 +2055,8 @@ $ dci-install-git-hooks /path/to/repo
 
 The command creates symlinks in Git's hooks directory pointing to the hook
 scripts shipped with `dci-pipeline`. It works from a regular checkout or a
-linked worktree. If a hook already exists, it is skipped.
+linked worktree, and honors a configured `core.hooksPath`. Broken symlinks
+left by older installs are replaced. If a hook already exists, it is skipped.
 
 #### What the hooks do
 
