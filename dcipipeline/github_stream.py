@@ -100,6 +100,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
+import time
 import urllib.error
 import urllib.request
 from urllib.parse import urlparse, urlunparse
@@ -133,9 +134,14 @@ DEFAULT_COMMAND_TIMEOUT = 3600
 HINT_TIMEOUT = 60
 HINT_LIST_COMMAND = ("dci-auto-launch", "--list-sections")
 
-# The comment events keep a specific authorization behavior (inheritance
-# of the repository and top level auth, refusal comment): they are told
-# apart with the reserved event_name key injected by parse_event().
+# The results of the GitHub API authorization checks are cached for this
+# many seconds, so a membership revoked on GitHub stops being honored
+# when the cache entry expires instead of when the service restarts.
+AUTH_CACHE_TTL = 3600
+
+# The comment events keep a specific authorization behavior (refusal
+# comment posted on the issue): they are told apart with the reserved
+# event_name key injected by parse_event().
 KIND_COMMENT = "issue_comment"
 KIND_PULL_REQUEST = "pull_request"
 
@@ -173,7 +179,7 @@ REFUSAL_FORMAT = "{sender} unauthorized to call {command}"
 REFUSAL_NO_SENDER_FORMAT = "unauthorized to call {command}: no login found"
 
 TOP_LEVEL_KEYS = ("auth", "commands", "hint_command", "repos")
-AUTH_KEYS = ("orgs", "collaborator")
+AUTH_KEYS = ("orgs", "collaborator", "repos")
 REPO_KEYS = (
     "auth",
     "commands",
@@ -490,12 +496,13 @@ class AuthSpec:
     "how the sender of an event is authorized"
 
     orgs: tuple = ()
+    repos: tuple = ()
     collaborator: bool = False
 
     @property
     def active(self):
         "return True if the specification restricts anything"
-        return bool(self.orgs) or self.collaborator
+        return bool(self.orgs) or bool(self.repos) or self.collaborator
 
 
 @dataclass
@@ -578,11 +585,24 @@ def _load_auth(value, where):
     if value is None:
         return None
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}: expected a mapping with orgs/collaborator")
+        raise ConfigError(f"{where}: expected a mapping with orgs/collaborator/repos")
+    if not value:
+        # An explicitly empty specification (auth: {}) is the public
+        # opt-out: every check is disabled.
+        return AuthSpec()
     _check_keys(value, AUTH_KEYS, where)
     orgs = _as_str_list(value.get("orgs", ()), f"{where}: orgs")
-    collaborator = _as_bool(value.get("collaborator", False), f"{where}: collaborator")
-    return AuthSpec(orgs=orgs, collaborator=collaborator)
+    repos = _as_str_list(value.get("repos", ()), f"{where}: repos")
+    for full_name in repos:
+        if "/" not in full_name:
+            raise ConfigError(
+                f"{where}: repos: expected <org>/<repo> names, got '{full_name}'"
+            )
+    # Any other specification checks the collaborators of the repository
+    # of the event by default: "collaborator: false" restricts it to the
+    # extra repositories and the organizations.
+    collaborator = _as_bool(value.get("collaborator", True), f"{where}: collaborator")
+    return AuthSpec(orgs=orgs, repos=repos, collaborator=collaborator)
 
 
 def _load_commands(value, where):
@@ -938,8 +958,9 @@ class GitHubClient:
 class AuthResolver:
     "resolve whether a sender is allowed by an auth specification"
 
-    def __init__(self, client):
+    def __init__(self, client, ttl=AUTH_CACHE_TTL):
         self.client = client
+        self.ttl = ttl
         self.cache = {}
 
     def allowed(self, spec, org, repo, sender):
@@ -951,23 +972,40 @@ class AuthResolver:
         # The collaborator check is repository specific, so the cache key
         # must contain the organization and the repository: two
         # repositories configured with the same specification must never
-        # share the result of the check.
+        # share the result of the check. The result is only valid for
+        # self.ttl seconds: a membership revoked on GitHub must stop
+        # being honored without restarting the service.
         key = (spec, org, repo, sender)
-        if key in self.cache:
-            return self.cache[key]
+        now = time.monotonic()
+        found = self.cache.get(key)
+        if found is not None and now < found[0] + self.ttl:
+            return found[1]
         if self.client.dry_run:
             LOG.info("dry-run: assuming %s is allowed", sender)
             result = True
         else:
+            # A sender matching ANY of the checks of the specification is
+            # authorized: collaborator of the repository of the event
+            # when "collaborator" is set, collaborator of one of the
+            # extra "repos", member of one of the "orgs". The
+            # collaborator check of an upstream repository the token has
+            # no push access to fails closed, leaving the organization
+            # membership to decide.
             result = False
             if spec.collaborator and self.client.is_collaborator(org, repo, sender):
                 result = True
+            if not result:
+                for full_name in spec.repos:
+                    extra_org, extra_repo = full_name.split("/", 1)
+                    if self.client.is_collaborator(extra_org, extra_repo, sender):
+                        result = True
+                        break
             if not result:
                 for organization in spec.orgs:
                     if self.client.is_org_member(organization, sender):
                         result = True
                         break
-        self.cache[key] = result
+        self.cache[key] = (now, result)
         return result
 
 
@@ -1356,15 +1394,13 @@ class Engine:
     def authorized(self, rule, repo, event):
         """check the authorization of the sender for the rule.
 
-        A comment event inherits the repository and the top-level auth when
-        the rule does not define its own. The other events do not inherit
-        anything: only an explicit rule-level auth applies, so that
-        enabling auth on a repository does not filter their events.
+        Every event inherits the repository and then the top-level auth
+        when the rule does not define its own, so enabling the
+        authorization anywhere filters every event kind, and an event
+        carrying no sender login is denied. A rule can opt out and apply
+        to every sender with an explicit empty auth (auth: {}).
         """
-        if event.get("event_name") == KIND_COMMENT:
-            spec = rule.auth or repo.auth or self.config.auth
-        else:
-            spec = rule.auth
+        spec = rule.auth or repo.auth or self.config.auth
         if spec is None or not spec.active:
             return True
         login = sender_login(event)

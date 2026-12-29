@@ -13,6 +13,12 @@
 # the comment bodies only; none of the rules of this file relied on it
 # matching the description of a pull request event.
 
+# Authorization of the senders: a collaborator of the repository of the
+# event (checked by default: "collaborator: false" disables it) or a
+# member of one of these organizations — any match allows the sender.
+# The collaborator check needs the token to have push access to the
+# repository: on a repository where it does not have it the check
+# fails closed and the organization membership decides.
 auth:
   orgs:
     - dci-labs
@@ -106,8 +112,9 @@ repos:
         command: preflight
 
   # The Ansible collection: the roles touched by the pull request select
-  # the job to run. Both rules are evaluated because of "continue: true",
-  # and the markdown files exclude the pull request.
+  # the job to run. The top level auth applies: only the members of the
+  # DCI organizations start a job. Both rules are evaluated because of
+  # "continue: true", and the markdown files exclude the pull request.
   "redhatci/ansible-collection-redhatci-ocp":
     voting: false
     rules:

@@ -37,14 +37,22 @@
 # != or !~. The comment rules must gate on 'data.github.payload.action == created' so that
 # editing or deleting a comment never launches a job.
 
-# Default authorization: a sender must be a member of one of these
-# organizations, or a collaborator of the repository when
-# "collaborator: true" is set.
+# Default authorization: a sender is authorized as a collaborator of the
+# repository of the event (checked by default: "collaborator: false"
+# disables it), as a collaborator of one of the extra "repos", or as a
+# member of one of these organizations — any match allows the sender.
+# The collaborator check sees the private members of the owning
+# organization but needs the token to have push access to the repository
+# being checked: keep the organizations for the repositories where it
+# does not.
 auth:
   orgs: &dci_orgs
     - dci-labs
     - distributedci
-  collaborator: false
+  # Extra repositories whose collaborators are authorized on every
+  # repository this file serves.
+  repos:
+    - dci-labs/grout
 
 # Commands shared by all the repositories. A shell command runs with bash
 # and the send_pending_msg, send_success_msg and send_comment helpers. The
@@ -175,8 +183,10 @@ repos:
         action: run
         command: check
 
-  # A repository where the changed files select the jobs to run. Both rules
-  # are evaluated because of "continue: true". The file conditions use one
+  # A repository where the changed files select the jobs to run. The top
+  # level auth applies: only the members of the DCI organizations start
+  # a job. Both rules are evaluated because of "continue: true". The
+  # file conditions use one
   # combined regular expression per rule: the legacy engine dispatched a
   # pull request when at least one non-ignored file matched file_match, so
   # a PR mixing matching code with a markdown file still dispatched. The

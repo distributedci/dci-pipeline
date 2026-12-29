@@ -14,10 +14,21 @@
 # the comment bodies only; none of the rules of this file relied on it
 # matching the description of a pull request event.
 
+# Authorization of the senders: a collaborator of the repository of the
+# event (checked by default: "collaborator: false" disables it) or a
+# member of one of these organizations — any match allows the sender.
+# The collaborator check needs the token to have push access to the
+# repository: on a repository where it does not have it the check
+# fails closed and the organization membership decides.
 auth:
   orgs:
     - dci-labs
     - distributedci
+
+# The top level auth applies to every rule of this file: only the
+# collaborators of the repository of the event and the members of these
+# organizations launch a job, the events of the other senders are
+# silently ignored.
 
 commands:
   launch: dci-auto-launch {{ event.data.github.payload.pull_request.html_url }}

@@ -1629,7 +1629,7 @@ def test_unauthorized_sender_without_login(tmp_path):
     ]
 
 
-def test_auth_is_not_checked_for_pull_request_events(tmp_path):
+def test_top_level_auth_is_checked_for_pull_request_events(tmp_path):
     text = """
 auth:
   orgs: [dci-labs]
@@ -1645,13 +1645,15 @@ repos:
         command: launch
 """
     engine, client, runner, auth = build(tmp_path, text, auth=FakeAuth(False))
-    engine.process(make_event(pr_payload(action="opened", sender="mallory")))
-    assert auth.requests == []
-    assert runner.calls == [("echo launch", None)]
+    results = engine.process(make_event(pr_payload(action="opened", sender="mallory")))
+    assert len(auth.requests) == 1
+    assert auth.requests[0][3] == "mallory"
+    assert runner.calls == []
     assert client.calls == []
+    assert results == []
 
 
-def test_pull_request_events_do_not_inherit_the_repository_auth(tmp_path):
+def test_pull_request_events_inherit_the_repository_auth(tmp_path):
     text = """
 commands:
   launch: echo launch
@@ -1668,8 +1670,58 @@ repos:
 """
     engine, client, runner, auth = build(tmp_path, text, auth=FakeAuth(False))
     engine.process(make_event(pr_payload(action="opened", sender="mallory")))
+    assert len(auth.requests) == 1
+    spec = auth.requests[0][0]
+    assert spec.orgs == ("dci-labs",)
+    assert runner.calls == []
+    assert client.calls == []
+
+
+def test_pull_request_event_without_sender_is_denied(tmp_path, caplog):
+    caplog.set_level(logging.INFO)
+    text = """
+auth:
+  orgs: [dci-labs]
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    engine, client, runner, _ = build(tmp_path, text, auth=FakeAuth(False))
+    engine.process(make_event(pr_payload(action="opened", sender=None)))
+    assert runner.calls == []
+    assert client.calls == []
+
+
+def test_empty_rule_auth_opts_out_of_the_inherited_auth(tmp_path):
+    text = """
+auth:
+  orgs: [dci-labs]
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        auth: {}
+        action: run
+        command: launch
+"""
+    engine, client, runner, auth = build(tmp_path, text, auth=FakeAuth(False))
+    engine.process(make_event(pr_payload(action="opened", sender="mallory")))
+    # an empty auth is an inactive specification: the resolver is never
+    # consulted and every sender is allowed
     assert auth.requests == []
     assert runner.calls == [("echo launch", None)]
+    assert client.calls == []
 
 
 PR_RULE_AUTH_CONFIG = """
@@ -1749,6 +1801,7 @@ repos:
         match: ['data.github.payload.comment.body =~ /dci-rerun']
         auth:
           orgs: [dci-labs, redhatci]
+          collaborator: false
         action: run
         command: launch
 """
@@ -1757,6 +1810,49 @@ repos:
     spec = auth.requests[0][0]
     assert spec.orgs == ("dci-labs", "redhatci")
     assert spec.collaborator is False
+
+
+def test_collaborator_check_is_on_by_default(tmp_path):
+    text = """
+auth:
+  orgs: [dci-labs]
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    config = github_stream.load_config(str(write_config(tmp_path, text)))
+    assert config.auth.orgs == ("dci-labs",)
+    # a non-empty specification checks the collaborators of the
+    # repository of the event without asking for it
+    assert config.auth.collaborator is True
+
+
+def test_collaborator_false_restricts_the_specification_to_the_orgs(tmp_path):
+    text = """
+auth:
+  orgs: [dci-labs]
+  collaborator: false
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    config = github_stream.load_config(str(write_config(tmp_path, text)))
+    assert config.auth.orgs == ("dci-labs",)
+    assert config.auth.collaborator is False
 
 
 def test_auth_resolver_uses_orgs_and_caches(tmp_path):
@@ -1770,12 +1866,73 @@ def test_auth_resolver_uses_orgs_and_caches(tmp_path):
     assert resolver.allowed(spec, "dci-labs", "grout", "") is False
 
 
+def test_auth_resolver_cache_expires(monkeypatch):
+    client = FakeClient(member_orgs=(("dci-labs", "alice"),))
+    resolver = github_stream.AuthResolver(client, ttl=100)
+    spec = github_stream.AuthSpec(orgs=("dci-labs",))
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(github_stream.time, "monotonic", lambda: clock["now"])
+    assert resolver.allowed(spec, "dci-labs", "grout", "alice") is True
+    assert client.read_kinds().count("is_org_member") == 1
+    # within the ttl the cached result is reused
+    clock["now"] = 1050.0
+    assert resolver.allowed(spec, "dci-labs", "grout", "alice") is True
+    assert client.read_kinds().count("is_org_member") == 1
+    # past the ttl the membership is checked again
+    clock["now"] = 1101.0
+    assert resolver.allowed(spec, "dci-labs", "grout", "alice") is True
+    assert client.read_kinds().count("is_org_member") == 2
+
+
 def test_auth_resolver_collaborator():
     client = FakeClient(collaborators=(("dci-labs", "grout", "alice"),))
     resolver = github_stream.AuthResolver(client)
     spec = github_stream.AuthSpec(collaborator=True)
     assert resolver.allowed(spec, "dci-labs", "grout", "alice") is True
     assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
+
+
+def test_auth_resolver_combined_collaborator_and_orgs():
+    client = FakeClient(
+        member_orgs=(("dci-labs", "bob"),),
+        collaborators=(("dci-labs", "grout", "carol"),),
+    )
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(collaborator=True, orgs=("dci-labs",))
+    # collaborator of the repository of the event
+    assert resolver.allowed(spec, "dci-labs", "grout", "carol") is True
+    # member of one of the organizations
+    assert resolver.allowed(spec, "dci-labs", "grout", "bob") is True
+    # neither
+    assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
+
+
+def test_auth_resolver_extra_repos():
+    client = FakeClient(collaborators=(("dci-labs", "grout", "alice"),))
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(repos=("dci-labs/grout",))
+    # the event is on another repository: the collaborator of the extra
+    # repository is authorized anyway
+    assert resolver.allowed(spec, "dci-labs", "vcp-config", "alice") is True
+    assert resolver.allowed(spec, "dci-labs", "vcp-config", "mallory") is False
+
+
+def test_auth_rejects_a_repo_without_organization(tmp_path):
+    text = """
+auth:
+  repos: [grout]
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+    with pytest.raises(github_stream.ConfigError):
+        github_stream.load_config(str(write_config(tmp_path, text)))
 
 
 def test_auth_resolver_does_not_share_the_cache_between_repositories():
