@@ -1,7 +1,7 @@
 #!/bin/bash
 
 COMMIT_MSG_FILE=$1
-GL_PASSED=".git/.gitleaks_passed"
+GL_PASSED="$(git rev-parse --absolute-git-dir)/.gitleaks_passed"
 
 if [[ -f "${GL_PASSED}" ]]; then
     GL_VER=$(cat "${GL_PASSED}")
