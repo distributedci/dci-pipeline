@@ -23,6 +23,12 @@ auth:
   orgs:
     - dci-labs
     - distributedci
+  # Explicitly allowed logins, compared without calling the GitHub API:
+  # a leading @, a trailing [bot] and the case are ignored. Handy for
+  # bot accounts that are neither collaborators nor organization
+  # members.
+  # users:
+  #   - coderabbitai[bot]
 
 commands:
   # dci-auto-launch reads the description of the pull request from its

@@ -1192,8 +1192,10 @@ A rule that runs a command or posts a comment can require the sender to
 pass any of the checks of an `auth` specification: collaborator of the
 repository of the event (on by default, `auth.collaborator: false`
 disables it), collaborator of extra repositories (`auth.repos`, a list
-of `<org>/<repo>` names), or member of an organization (`auth.orgs`).
-Any non-empty specification checks the collaborators of the repository
+of `<org>/<repo>` names), member of an organization (`auth.orgs`), or
+one of the explicitly allowed accounts (`auth.users`, a list of GitHub
+logins, typically bot accounts like `coderabbitai[bot]`). Any
+non-empty specification checks the collaborators of the repository
 of the event unless asked not to, so listing the organizations is all
 it takes to combine the repository and the organization checks:
 
@@ -1203,6 +1205,27 @@ auth:
     - dci-labs
     - distributedci
 ```
+
+The `auth.users` check is the simplest one: the login of the sender is
+compared to the entries of the list without calling the GitHub API, so
+it is neither cached nor rate limited and it always decides, even when
+the token has no access to the repository at all. It is independent of
+`collaborator: false` and combines with the other checks in any-match
+fashion:
+
+```YAML
+auth:
+  orgs:
+    - dci-labs
+  users:
+    - coderabbitai[bot]
+```
+
+The logins of the `users` list and the login of the sender are
+normalized before being compared: a leading `@` (a mention), a
+trailing `[bot]` (a bot account) and the case are ignored, so
+`@CodeRabbitAI[bot]`, `coderabbitai` and `CodeRabbitAI` all name the
+same account.
 
 The collaborator check is the strongest one: it sees the private
 members of the owning organization (they get an access to every
@@ -1227,7 +1250,9 @@ The authorization is resolved with the GitHub API and cached for one
 hour; the cache is keyed on the repository and on the sender, so a
 collaborator of one repository is never trusted on another one sharing
 the same `auth` block, and a membership revoked on GitHub stops being
-honored when the cache entry expires.
+honored when the cache entry expires. The `users` check alone bypasses
+this machinery: it is a static comparison, so it never expires and
+never hits the API.
 
 When the sender of a comment on a pull request is not allowed, a single
 comment is posted (`<sender> unauthorized to call <rule name>`) and

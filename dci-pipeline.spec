@@ -1,6 +1,6 @@
 Name:           dci-pipeline
 # to keep in sync with setup.py and Dockerfile
-Version:        0.22.0
+Version:        0.23.0
 Release:        1.VERS%{?dist}
 Summary:        CI pipeline management for DCI jobs
 License:        ASL 2.0
@@ -171,6 +171,10 @@ exit 0
 %attr(2770, dci-queue, dci-queue) /var/lib/dci-queue
 
 %changelog
+* Tue Dec 29 2026 Coding Agent <dcibot@redhat.com> 0.23.0-1
+- dci-github-stream: authorize explicit GitHub logins in the auth policy
+  with a new auth.users key of the configuration
+
 * Wed Dec 16 2026 Coding Agent <dcibot@redhat.com> 0.22.0-1
 - dci-github-stream: open the events of the DCI control server to the
   rules (breaking configuration format change: the GitHub webhooks live
