@@ -671,6 +671,42 @@ repos: {}
     assert "expected a list" in str(excinfo.value)
 
 
+def test_config_rejects_malformed_users(tmp_path):
+    text = """
+auth:
+  users: dci-labs
+repos: {}
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    assert "users" in str(excinfo.value)
+    assert "expected a list" in str(excinfo.value)
+
+    text = """
+auth:
+  users: [42]
+repos: {}
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    assert "users" in str(excinfo.value)
+    assert "expected a string" in str(excinfo.value)
+
+    # an entry that normalizes to the empty string can never match
+    text = """
+auth:
+  users: ['@[bot]']
+repos: {}
+"""
+    path = write_config(tmp_path, text)
+    with pytest.raises(github_stream.ConfigError) as excinfo:
+        github_stream.load_config(str(path))
+    assert "users" in str(excinfo.value)
+    assert "expected GitHub logins" in str(excinfo.value)
+
+
 def test_config_accepts_at_tokens_that_are_not_templates(tmp_path):
     text = """
 commands:
@@ -1958,6 +1994,219 @@ def test_auth_resolver_dry_run_allows_everything():
     client.dry_run = True
     resolver = github_stream.AuthResolver(client)
     assert resolver.allowed(github_stream.AuthSpec(orgs=("dci-labs",)), "o", "r", "x")
+
+
+USERS_AUTH_CONFIG = """
+auth:
+  users: ['coderabbitai[bot]']
+  collaborator: false
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: opened
+        match: ['data.github.payload.action == opened']
+        action: run
+        command: launch
+"""
+
+USERS_COMMENT_AUTH_CONFIG = """
+auth:
+  users: ['coderabbitai[bot]']
+  collaborator: false
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: dci-rerun
+        match:
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\\s*/dci-rerun'
+        action: run
+        command: launch
+"""
+
+
+def test_config_loads_the_users_allowlist(tmp_path):
+    config = github_stream.load_config(str(write_config(tmp_path, USERS_AUTH_CONFIG)))
+    # the entries are stored normalized: the leading @ of a mention, the
+    # [bot] suffix of a bot account and the case are stripped
+    assert config.auth.users == ("coderabbitai",)
+    # the collaborator default is unchanged by the users key
+    assert config.auth.collaborator is False
+    # the normalization applies to the human spellings too
+    text = USERS_AUTH_CONFIG.replace(
+        "['coderabbitai[bot]']", "['@CodeRabbitAI', 'Alice']"
+    )
+    config = github_stream.load_config(str(write_config(tmp_path, text)))
+    assert config.auth.users == ("coderabbitai", "alice")
+
+
+def test_config_empty_users_is_a_noop(tmp_path):
+    config = github_stream.load_config(
+        str(
+            write_config(
+                tmp_path, USERS_AUTH_CONFIG.replace("['coderabbitai[bot]']", "[]")
+            )
+        )
+    )
+    # an empty users list does not activate the specification by itself
+    assert config.auth.users == ()
+    assert github_stream.AuthSpec(users=()).active is False
+    assert github_stream.AuthSpec(users=("coderabbitai",)).active is True
+
+
+def test_auth_resolver_users_allowlist():
+    client = FakeClient()
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(users=("coderabbitai",), collaborator=False)
+    assert resolver.allowed(spec, "dci-labs", "grout", "coderabbitai[bot]") is True
+    # the users check is static: no GitHub API call and no cache entry
+    assert client.reads == []
+    assert resolver.cache == {}
+    assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
+    assert resolver.allowed(spec, "dci-labs", "grout", "") is False
+    assert client.reads == []
+
+
+def test_auth_resolver_users_normalization():
+    client = FakeClient()
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(users=("coderabbitai",), collaborator=False)
+    for sender in (
+        "coderabbitai",
+        "coderabbitai[bot]",
+        "CodeRabbitAI",
+        "@coderabbitai",
+    ):
+        assert resolver.allowed(spec, "dci-labs", "grout", sender) is True
+    assert client.reads == []
+
+
+def test_auth_resolver_combined_orgs_and_users():
+    client = FakeClient(member_orgs=(("dci-labs", "bob"),))
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(
+        collaborator=False, orgs=("dci-labs",), users=("coderabbitai",)
+    )
+    # the explicitly allowed user is authorized without any API call
+    assert resolver.allowed(spec, "dci-labs", "grout", "coderabbitai[bot]") is True
+    assert client.reads == []
+    # a member of one of the organizations is authorized as before
+    assert resolver.allowed(spec, "dci-labs", "grout", "bob") is True
+    assert ("is_org_member", "dci-labs", "bob") in client.reads
+    # neither
+    assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
+
+
+def test_auth_resolver_empty_users_keeps_the_orgs_semantics():
+    client = FakeClient(member_orgs=(("dci-labs", "alice"),))
+    resolver = github_stream.AuthResolver(client)
+    spec = github_stream.AuthSpec(collaborator=False, orgs=("dci-labs",), users=())
+    assert resolver.allowed(spec, "dci-labs", "grout", "alice") is True
+    assert resolver.allowed(spec, "dci-labs", "grout", "mallory") is False
+
+
+def test_users_allowlist_on_a_pull_request_event(tmp_path):
+    client = FakeClient()
+    resolver = github_stream.AuthResolver(client)
+    engine, client, runner, _ = build(
+        tmp_path, USERS_AUTH_CONFIG, client=client, auth=resolver
+    )
+    results = engine.process(
+        make_event(pr_payload(action="opened", sender="coderabbitai[bot]"))
+    )
+    assert [item["action"] for item in results] == ["run", "command"]
+    assert runner.calls == [("echo launch", None)]
+    # the bot never triggers a GitHub API read
+    assert client.reads == []
+    # an unlisted sender is silently skipped
+    runner.calls.clear()
+    results = engine.process(make_event(pr_payload(action="opened", sender="mallory")))
+    assert results == []
+    assert runner.calls == []
+    assert client.calls == []
+
+
+def test_users_allowlist_on_a_comment_event(tmp_path):
+    client = FakeClient()
+    resolver = github_stream.AuthResolver(client)
+    engine, client, runner, _ = build(
+        tmp_path, USERS_COMMENT_AUTH_CONFIG, client=client, auth=resolver
+    )
+    engine.process(make_event(comment_payload(sender="coderabbitai[bot]")))
+    assert runner.calls == [("echo launch", None)]
+    assert client.calls == []
+    assert client.reads == []
+    # an unlisted sender is refused with exactly one comment
+    runner.calls.clear()
+    results = engine.process(make_event(comment_payload(sender="mallory")))
+    assert [item["action"] for item in results] == []
+    assert runner.calls == []
+    assert client.calls == [
+        ("comment", COMMENTS_URL, "mallory unauthorized to call dci-rerun")
+    ]
+
+
+def test_top_level_users_auth_is_inherited(tmp_path):
+    # the rules carry no auth of their own: the top level users
+    # allowlist applies to every event kind
+    for text, payload in (
+        (USERS_AUTH_CONFIG, pr_payload(action="opened", sender="coderabbitai[bot]")),
+        (
+            USERS_COMMENT_AUTH_CONFIG,
+            comment_payload(sender="coderabbitai[bot]"),
+        ),
+    ):
+        client = FakeClient()
+        resolver = github_stream.AuthResolver(client)
+        engine, client, runner, _ = build(tmp_path, text, client=client, auth=resolver)
+        engine.process(make_event(payload))
+        assert runner.calls == [("echo launch", None)]
+        assert client.calls == []
+
+
+def test_rule_level_users_overrides_the_inherited_auth(tmp_path):
+    # the top level auth lets the members of the organization through,
+    # but the rule level specification replaces it wholesale: only the
+    # allowlisted bot is authorized
+    text = """
+auth:
+  orgs: [dci-labs]
+  collaborator: false
+commands:
+  launch: echo launch
+repos:
+  "dci-labs/grout":
+    voting: false
+    rules:
+      - name: dci-rerun
+        match:
+          - 'data.github.payload.action == created'
+          - 'data.github.payload.comment.body =~ (?i)^\\s*/dci-rerun'
+        auth:
+          users: ['coderabbitai[bot]']
+          collaborator: false
+        action: run
+        command: launch
+"""
+    client = FakeClient(member_orgs=(("dci-labs", "alice"),))
+    resolver = github_stream.AuthResolver(client)
+    engine, client, runner, _ = build(tmp_path, text, client=client, auth=resolver)
+    engine.process(make_event(comment_payload(sender="coderabbitai[bot]")))
+    assert runner.calls == [("echo launch", None)]
+    assert client.calls == []
+    assert client.reads == []
+    runner.calls.clear()
+    engine.process(make_event(comment_payload(sender="alice")))
+    assert runner.calls == []
+    assert client.calls == [
+        ("comment", COMMENTS_URL, "alice unauthorized to call dci-rerun")
+    ]
 
 
 #

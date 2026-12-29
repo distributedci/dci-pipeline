@@ -179,7 +179,7 @@ REFUSAL_FORMAT = "{sender} unauthorized to call {command}"
 REFUSAL_NO_SENDER_FORMAT = "unauthorized to call {command}: no login found"
 
 TOP_LEVEL_KEYS = ("auth", "commands", "hint_command", "repos")
-AUTH_KEYS = ("orgs", "collaborator", "repos")
+AUTH_KEYS = ("orgs", "collaborator", "repos", "users")
 REPO_KEYS = (
     "auth",
     "commands",
@@ -498,11 +498,16 @@ class AuthSpec:
     orgs: tuple = ()
     repos: tuple = ()
     collaborator: bool = False
+    # explicit GitHub logins allowed by name (bot accounts included),
+    # stored normalized
+    users: tuple = ()
 
     @property
     def active(self):
         "return True if the specification restricts anything"
-        return bool(self.orgs) or bool(self.repos) or self.collaborator
+        return (
+            bool(self.orgs) or bool(self.repos) or bool(self.users) or self.collaborator
+        )
 
 
 @dataclass
@@ -580,12 +585,31 @@ def _as_str_list(value, where):
     return tuple(_as_str(item, where) for item in _as_list(value, where))
 
 
+def _normalize_login(login):
+    """normalize a GitHub login for comparison purposes.
+
+    The leading @ of a mention, the [bot] suffix of a bot account and
+    the case are irrelevant: "@CodeRabbitAI[bot]", "coderabbitai" and
+    "CodeRabbitAI" all name the same account. An empty or missing login
+    normalizes to the empty string, which never matches an entry of the
+    users allowlist.
+    """
+    login = login or ""
+    if login.startswith("@"):
+        login = login[1:]
+    if login.endswith("[bot]"):
+        login = login[: -len("[bot]")]
+    return login.lower()
+
+
 def _load_auth(value, where):
     "validate an auth specification"
     if value is None:
         return None
     if not isinstance(value, dict):
-        raise ConfigError(f"{where}: expected a mapping with orgs/collaborator/repos")
+        raise ConfigError(
+            f"{where}: expected a mapping with orgs/collaborator/repos/users"
+        )
     if not value:
         # An explicitly empty specification (auth: {}) is the public
         # opt-out: every check is disabled.
@@ -598,11 +622,18 @@ def _load_auth(value, where):
             raise ConfigError(
                 f"{where}: repos: expected <org>/<repo> names, got '{full_name}'"
             )
+    users = _as_str_list(value.get("users", ()), f"{where}: users")
+    users = tuple(_normalize_login(user) for user in users)
+    for user in users:
+        if not user:
+            raise ConfigError(
+                f"{where}: users: expected GitHub logins, got an empty one"
+            )
     # Any other specification checks the collaborators of the repository
     # of the event by default: "collaborator: false" restricts it to the
-    # extra repositories and the organizations.
+    # extra repositories, the organizations and the explicit users.
     collaborator = _as_bool(value.get("collaborator", True), f"{where}: collaborator")
-    return AuthSpec(orgs=orgs, repos=repos, collaborator=collaborator)
+    return AuthSpec(orgs=orgs, repos=repos, collaborator=collaborator, users=users)
 
 
 def _load_commands(value, where):
@@ -969,6 +1000,12 @@ class AuthResolver:
             return True
         if not sender:
             return False
+        # The users check is static: the sender is compared to the
+        # normalized logins of the specification without any GitHub API
+        # call, so it is neither cached nor rate limited. It comes before
+        # the cached checks so an allowlisted sender never triggers one.
+        if _normalize_login(sender) in spec.users:
+            return True
         # The collaborator check is repository specific, so the cache key
         # must contain the organization and the repository: two
         # repositories configured with the same specification must never
@@ -987,10 +1024,10 @@ class AuthResolver:
             # A sender matching ANY of the checks of the specification is
             # authorized: collaborator of the repository of the event
             # when "collaborator" is set, collaborator of one of the
-            # extra "repos", member of one of the "orgs". The
-            # collaborator check of an upstream repository the token has
-            # no push access to fails closed, leaving the organization
-            # membership to decide.
+            # extra "repos", member of one of the "orgs", or one of the
+            # explicitly allowed "users". The collaborator check of an
+            # upstream repository the token has no push access to fails
+            # closed, leaving the organization membership to decide.
             result = False
             if spec.collaborator and self.client.is_collaborator(org, repo, sender):
                 result = True
